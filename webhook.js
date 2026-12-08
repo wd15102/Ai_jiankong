@@ -15,6 +15,8 @@ const motiondetect = require("./lib/motiondetect"); // 本地补充人形检测(
 const store = require("./lib/store"); // events.json 跨进程事务存储(与 monitor/webapp 共用同一把锁)
 const hdcapture = require("./lib/hdcapture"); // 高清抓图: 主码流截帧, 失败回落原抓图接口
 const capturename = require("./lib/capturename"); // 抓图文件名: {村名}_{日期}_{序列号}[_p].jpg
+const ezvizVideo = require("./lib/ezviz_video"); // 萤石SD卡报警视频: 事件前后片段回放下载+转码(需 bin/ffmpeg-hevc.exe)
+const capturepaths = require("./lib/capturepaths"); // captures 路径统一解析: <序列号>/<日期>/ 新结构 + 旧路径回退
 
 const ROOT = __dirname;
 const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "config.json"), "utf8"));
@@ -619,7 +621,7 @@ function ensureThumbFile(file) {
   try {
     if (!file) return;
     const base = path.basename(file);
-    const origPath = path.join(ROOT, "captures", base);
+    const origPath = capturepaths.resolveEventImage(ROOT, base);
     if (!fs.existsSync(origPath)) return;
     const thumbPath = thumbPathOf(base);
     if (fs.existsSync(thumbPath)) return;
@@ -743,6 +745,9 @@ async function handleEzvizPushInner(bodyRaw, headers) {
       p.alarmType = "SmartHumanDet";
       var tagBasic = (tagRoot && tagRoot.basic) || (tagInfo && tagInfo.basic) || null; // basic在payload顶层, 与intelligentTag同级
       if (tagBasic && tagBasic.dateTime) p.alarmTime = tagBasic.dateTime; // 段开始时间比messageTime(收到时间)准
+      // 事件段起止时间(视频片段定位用): intelligentTag 里的 startTime/endTime 是设备端真实事件区间
+      if (tagInfo && tagInfo.startTime) p._evStartIso = tagInfo.startTime;
+      if (tagInfo && tagInfo.endTime) p._evEndIso = tagInfo.endTime;
       // 注: payload里的截图fileid是设备本地存储, streamer/alarm/url/get取不到(Read error),
       // 故不设picUrl, 由下游"复用同活动报警存图→现场抓图"兜底
     }
@@ -901,8 +906,8 @@ async function handleEzvizPushInner(bodyRaw, headers) {
         _motionCool[serial] = nowMsCap;
         try {
           var _fname = capturename.captureFileName(serial, ts || Date.now(), deviceVillage(serial), false);
-          fs.mkdirSync(CAPTURE_DIR, { recursive: true });
-          await hdcapture.captureHD(client, serial, path.join(CAPTURE_DIR, _fname));
+
+          await hdcapture.captureHD(client, serial, path.join(capturepaths.captureSubdir(ROOT, serial, ts || Date.now()), _fname));
           console.log("[萤石推送] 移动侦测无截图, 抓图: " + _fname);
         } catch (e) { console.log("[萤石推送] 移动侦测抓图失败: " + String(e.message).slice(0, 80)); }
       }
@@ -941,8 +946,8 @@ async function handleEzvizPushInner(bodyRaw, headers) {
         const srcP = path.join(MOTION_DIR, _fname);
         if (fs.existsSync(srcP)) {
           fname = _fname;
-          try { fs.renameSync(srcP, path.join(ROOT, "captures", fname)); }
-          catch (eR) { fs.copyFileSync(srcP, path.join(ROOT, "captures", fname)); try { fs.unlinkSync(srcP); } catch (eU) {} }
+          try { fs.renameSync(srcP, path.join(capturepaths.captureSubdir(ROOT, serial, ts || Date.now()), fname)); }
+          catch (eR) { fs.copyFileSync(srcP, path.join(capturepaths.captureSubdir(ROOT, serial, ts || Date.now()), fname)); try { fs.unlinkSync(srcP); } catch (eU) {} }
           console.log("[萤石推送] 使用本地算法检测的同一张快照: " + fname);
         }
       } catch (eM1) {}
@@ -951,22 +956,22 @@ async function handleEzvizPushInner(bodyRaw, headers) {
       fname = capturename.captureFileName(serial, ts || Date.now(), deviceVillage(serial), true);
       // 同一活动多条消息可能携带相同报警时间 → 文件名相同: 已存在则加后缀避免共用同一文件
       // (两条事件共用一个 file 会让 analyzeAndStore 只回写先匹配到的那条, 另一条的 ai 永远是占位)
-      if (fs.existsSync(path.join(ROOT, "captures", fname))) {
+      if (fs.existsSync(path.join(capturepaths.captureSubdir(ROOT, serial, ts || Date.now()), fname))) {
         fname = capturename.captureFileName(serial, ts || Date.now(), deviceVillage(serial), true).replace(/\.jpg$/, "_" + Date.now() + ".jpg");
       }
       try {
-        await client.downloadTo(picUrl, path.join(ROOT, "captures", fname));
+        await client.downloadTo(picUrl, path.join(capturepaths.captureSubdir(ROOT, serial, ts || Date.now()), fname));
         // 占位图防御: 快照正常档为768x432, 拿到≤640宽(如512x288错误提示图)视为无效, 转高清截帧
         var _snapSz = null;
-        try { _snapSz = hdcapture.jpegSize(fs.readFileSync(path.join(ROOT, "captures", fname))); } catch (eSz) {}
+        try { _snapSz = hdcapture.jpegSize(fs.readFileSync(path.join(capturepaths.captureSubdir(ROOT, serial, ts || Date.now()), fname))); } catch (eSz) {}
         if (!_snapSz || !_snapSz.w || _snapSz.w <= 640) {
           console.log("[萤石推送] 报警截图疑似错误占位图(" + (_snapSz ? _snapSz.w + "x" + _snapSz.h : "无法解析") + "), 转高清截帧");
-          try { fs.unlinkSync(path.join(ROOT, "captures", fname)); } catch (eU) {}
+          try { fs.unlinkSync(path.join(capturepaths.captureSubdir(ROOT, serial, ts || Date.now()), fname)); } catch (eU) {}
           fname = "";
         } else {
           console.log("[萤石推送] 报警自带截图: " + fname);
           // 推送记录页专用图(永久保留): 复制一份到 captures/push/
-          if (savePushRecordImage(serial, ts, path.join(ROOT, "captures", fname))) console.log("[萤石推送] 推送记录图已留存 push/: " + fname);
+          if (savePushRecordImage(serial, ts, path.join(capturepaths.captureSubdir(ROOT, serial, ts || Date.now()), fname))) console.log("[萤石推送] 推送记录图已留存 push/: " + fname);
         }
       }
       catch (e) { console.log("[萤石推送] 截图下载失败, 转高清截帧: " + e.message); fname = ""; }
@@ -974,7 +979,7 @@ async function handleEzvizPushInner(bodyRaw, headers) {
     if (!fname) {
       try {
         fname = capturename.captureFileName(serial, Date.now(), deviceVillage(serial), false);
-        await hdcapture.captureHD(client, serial, path.join(ROOT, "captures", fname));
+        await hdcapture.captureHD(client, serial, path.join(capturepaths.captureSubdir(ROOT, serial, Date.now()), fname));
         console.log("[萤石推送] 高清截帧: " + fname);
       } catch (e2) {
         fname = "";
@@ -1009,7 +1014,7 @@ async function handleEzvizPushInner(bodyRaw, headers) {
           // 事件记录的 file 只存文件名、静态服务也只服务 captures/ 根目录 —— 选中就必须搬进主目录。
           // 否则几小时后 motion 清理一跑, 这条事件就成了"有记录、图已裂"。
           try {
-            var _srcP = path.join(MOTION_DIR, reused.f), _dstP = path.join(CAPTURE_DIR, reused.f);
+            var _srcP = path.join(MOTION_DIR, reused.f), _dstP = path.join(capturepaths.captureSubdir(ROOT, serial, reused.t), reused.f);
             try { fs.renameSync(_srcP, _dstP); }
             catch (eR) { fs.copyFileSync(_srcP, _dstP); try { fs.unlinkSync(_srcP); } catch (eU) {} }
           } catch (eM) {
@@ -1069,6 +1074,29 @@ async function handleEzvizPushInner(bodyRaw, headers) {
     } else {
       console.log("[萤石推送] 已记录: " + devName + " " + alarmTime + " " + (typeName || "AI结果"));
     }
+    // 萤石SD卡报警视频: 入库成功后异步抓取[报警时刻-5s, 报警时刻+15s]的SD卡录像片段,
+    // 下载+转码完成后回写 ev.video(不阻塞AI判读/微信推送主链路; config.ezvizVideo.enabled=false 可关闭)
+    if (commit.ok && commit.written && serial && (cfg.ezvizVideo || {}).enabled !== false) {
+      try {
+        ezvizVideo.grabAlarmVideo({
+          serial: serial,
+          startMs: evTs,
+          endMs: evTs
+        }, function (err, videoRel) {
+          if (err) { console.log("[萤石视频] 抓取失败(" + serial + "): " + err.message); return; }
+          if (!videoRel) return; // 冷却跳过
+          store.updateEvents(ROOT, function (arr) {
+            var hit = arr.filter(function (e) { return e.source !== "kanjia" && e.serial === serial && Math.abs((e.ts || 0) - evTs) < 90e3; });
+            if (!hit.length) return false;
+            hit[hit.length - 1].video = videoRel;
+            return true;
+          }, { cap: store.eventCap(cfg) });
+          console.log("[萤石视频] 事件已挂载视频: " + serial + " -> " + videoRel);
+        });
+      } catch (eVid) {
+        console.log("[萤石视频] 触发异常(不影响推送): " + eVid.message);
+      }
+    }
     // 自动AI判读后推送到家人微信（测试号模板消息）
     const pubBase = String(((cfg.wxTest || {}).publicBase) || "").replace(/\/$/, "");
     let aiTxt = "";
@@ -1090,7 +1118,7 @@ async function handleEzvizPushInner(bodyRaw, headers) {
           // 2026-09-30 补人形提取: vehPrompt的回答常附带画面里的人形描述("仅有一名女性人员处于站立状态"),
           // 旧逻辑只取"有没有车", 有人站着也被整条按"无车"记录不推送 → 漏报(18:0x 菜地站人实测)。
           // 用 judgePerson 从回答中提取人形判定: 有人 → personFromVeh=true, 后续按人员活动推送。
-          const r = await analyzeImageAI(path.join(ROOT, "captures", fname), vehPrompt);
+          const r = await analyzeImageAI(capturepaths.resolveEventImage(ROOT, fname), vehPrompt);
           aiTxt = r.content || "";
           const jVeh = aiTxt ? judgePerson(aiTxt) : null;
           if (jVeh && jVeh.matched && jVeh.person) personFromVeh = true;
@@ -1107,7 +1135,7 @@ async function handleEzvizPushInner(bodyRaw, headers) {
           // 旧规则"任一判有人即有人"实测被 Agnes 的光影误判劫持(9-30 12:42/13:04 两次: mota判无人、
           // Agnes误判有人 → 结论有人, 空画面标红"有人"); mota 校准 4/4 且卡片文案本就取 mota 的,
           // 单链判定后徽章与文字天然一致。判读失败(aiTxt空)时照旧放行, 不确定不拦防漏报。
-          const r = await analyzeImageAI(path.join(ROOT, "captures", fname), hitPrompt);
+          const r = await analyzeImageAI(capturepaths.resolveEventImage(ROOT, fname), hitPrompt);
           aiTxt = r.content || "";
           if (aiTxt) {
             const jHit = judgePerson(aiTxt);
@@ -1135,7 +1163,7 @@ async function handleEzvizPushInner(bodyRaw, headers) {
     // localVehHit=true 的车辆事件不用再跑(上游已判定过)
     if (vehEnabledFor(serial) && fname && !localVehHit) {
       try {
-        const vr = await vehicledetect.analyzeFrame(ROOT, serial, path.join(ROOT, "captures", fname));
+        const vr = await vehicledetect.analyzeFrame(ROOT, serial, capturepaths.resolveEventImage(ROOT, fname));
         if (vr && vr.vehicleLike) {
           localVeh = true;
           console.log("[车辆检测] ★ 命中车辆特征: " + devName + " 面积占" + (vr.top.area / vehicledetect.PX0 * 100).toFixed(1) +
@@ -1198,7 +1226,7 @@ async function handleEzvizPushInner(bodyRaw, headers) {
         const clearFrame = fname && (!localVehHit || vehVerdictFromAi(aiTxt) === "no") &&
           (!jRef || jRef.person === false) && (!devJudge || !devJudge.matched || devJudge.person === false);
         if (clearFrame) {
-          motiondetect.refreshRefFrom(ROOT, serial, path.join(ROOT, "captures", fname))
+          motiondetect.refreshRefFrom(ROOT, serial, capturepaths.resolveEventImage(ROOT, fname))
             .then(function () { console.log("[萤石推送] 已用AI确认的干净帧刷新背景参考图: " + serial); })
             .catch(function () {});
         }
@@ -1246,23 +1274,27 @@ async function handleEzvizPushInner(bodyRaw, headers) {
       scheduleNoPicRecapture(serial, evTs, devName);
       return;
     }
-    // 语义化标题: 含设备名, 去掉"⚠️老家"等冗余前缀; 称呼(亲爱的东哥等)由 dear() 在发送时自动加在 first 前
-    // localHit 时标注【本地算法】, 让家人知道这条是本地视觉算法(非萤石设备端/非云端AI)抓到的
-    // localVeh/localVehHit 时标注【驾车/骑车】, 车型由云端AI复核后体现在kw3结论里
+    // 语义化标题: "监控-事件" 格式(如"木山村前门-有人移动"/"木山村-有车来了"),
+    // 标题一眼看清哪个监控、什么事件(2026-12-03 东哥要求); 称呼(亲爱的东哥等)由 dear() 自动加在 first 前。
+    // 设备短名=设备名去掉型号后缀(木山村前门-PD1→木山村前门, 双溪村-CP1云台机→双溪村);
+    // 【本地算法】来源标注移到 kw4 报警类型, 不占标题; 车型/AI结论体现在 kw3。
     let firstLine;
-    const localTag = (localHit || localVehHit) ? "【本地算法】" : "";
-    const vehTag = (!personFromVeh && (localVeh || localVehHit)) ? "【驾车/骑车】" : "";
+    let eventLabel; // 事件词(用于选模板标题): 有人来了/有车来了/画面变动/画面异常
     if (localVehHit && !localHit) {
       // AI在车辆复核中发现了人 → 按人员活动推送(车辆判"无车"时不再谎报"有车辆经过")
-      if (personFromVeh) firstLine = localTag + "检测到" + devName + "有人员活动";
-      else firstLine = localTag + vehTag + (aiTxt ? "检测到" + devName + "有车辆经过" : "检测到" + devName + "疑似有车辆经过");
+      if (personFromVeh) { firstLine = shortDevName(serial) + "-有人来了"; eventLabel = "有人来了"; }
+      else { firstLine = shortDevName(serial) + "-" + (aiTxt ? "有车来了" : "疑似有车来了"); eventLabel = "有车来了"; }
     } else if (aiTxt) {
-      firstLine = localTag + vehTag + (noPerson ? ("检测到" + devName + "画面异常，AI提示需关注") : ("检测到" + devName + "有人员活动"));
+      firstLine = shortDevName(serial) + "-" + (noPerson ? "画面异常" : "有人来了"); eventLabel = noPerson ? "画面异常" : "有人来了";
     } else if (isPersonType || personByText) {
-      firstLine = localTag + vehTag + "检测到" + devName + "有人员活动";
+      firstLine = shortDevName(serial) + "-有人来了"; eventLabel = "有人来了";
     } else {
-      firstLine = localTag + "检测到" + devName + "有移动侦测";
+      firstLine = shortDevName(serial) + "-画面变动"; eventLabel = "画面变动";
     }
+    // 动态模板标题: 微信模板标题是后台写死的, 一个"监控-事件"组合一个模板(test号上限10个, 当前8个够用)。
+    // 按组合选模板ID; 没配的组合回落默认模板, 不影响推送。
+    const tplKey = placeKey(shortDevName(serial)) + "-" + eventLabel;
+    const tplId = ((cfg.wxTest || {}).templates || {})[tplKey] || (cfg.wxTest || {}).templateId || "";
     // 推送链接必须兜底到"一定有响应"的地址。
     // 事故(2026-09-12 07:32): IntelligentTag人形标签本身不带图, 复用同活动报警存图与兜底抓图又双双失败,
     //   于是 fname="" 且 picUrl="" -> 模板消息 url 传空串。微信对空 url 的模板消息**点击无任何跳转**,
@@ -1302,7 +1334,8 @@ async function handleEzvizPushInner(bodyRaw, headers) {
     } else {
       kw3 = "⏳ AI未判读，详见看板";
     }
-    const kw4 = (localVehHit && !personFromVeh) ? "车辆检测(本地算法)" : (personFromVeh ? "人形检测(AI)" : (typeName || (isPersonType || personByText ? "人形检测" : "移动侦测")));
+    let kw4 = (localVehHit && !personFromVeh) ? "车辆检测" : (personFromVeh ? "人形检测" : (typeName || (isPersonType || personByText ? "人形检测" : "移动侦测")));
+    if (localHit || localVehHit) kw4 += "(本地算法)"; // 来源标注从标题挪到报警类型, 标题保持"监控-事件"简洁
     const kw5 = fname ? "✅ 有现场照片" : "❌ 未取到照片";
     // 活动推送占位(2026-09-30): 同一活动的第二条消息在第一条推送尚未完成时到达, 旧判重只认
     // person===true, 车辆事件(不判人)person=false 挡不住 —— 同一辆电动车经过推出两条(9-30
@@ -1316,14 +1349,16 @@ async function handleEzvizPushInner(bodyRaw, headers) {
       t.pushPending = true;
       return true;
     });
+    // keyword2(卡片设备行)也放"监控-事件": 新版微信卡片只渲染 模板标题+keyword字段+详情,
+    // first 不显示 —— 事件信息必须靠 keyword2 露出来, 否则标题改动在卡片上看不见。
     pushTestTemplate(
       firstLine,
       alarmTime,
-      devName,
+      firstLine,
       pushRemark,
       detailUrl,
       false,
-      { serial: serial, alarm: true, kw3: kw3, kw4: kw4, kw5: kw5 }  // alarm=true: 应用推送时段限制(名单内openid只在 config.push.timeWindow.windows 各时段内推, 当前为10~12/14~20); 按设备所属村过滤推送对象(双溪村组只收双溪村/同事组不收); kw3/kw4/kw5: 卡片显示的AI结论/报警类型/照片状态
+      { serial: serial, alarm: true, kw3: kw3, kw4: kw4, kw5: kw5, tplId: tplId }  // alarm=true: 应用推送时段限制(名单内openid只在 config.push.timeWindow.windows 各时段内推, 当前为10~12/14~20); 按设备所属村过滤推送对象(双溪村组只收双溪村/同事组不收); tplId=按"监控-事件"选的后台模板ID(动态标题)
     ).then(function (ok) {
       // 真正送达过才标记"已推送" —— 全部被时段/分组/限流跳过时(ok=0)不标记且清除占位,
       // 后续同活动的消息仍有机会送达, 不会因为一次谁都没收到就永久静默。
@@ -1357,7 +1392,7 @@ async function analyzeImageAI(file, promptOverride) {
 }
 async function analyzeAndStore(file) {
   if (!file) return "";
-  const absPath = path.isAbsolute(file) ? file : path.join(ROOT, "captures", file);
+  const absPath = path.isAbsolute(file) ? file : capturepaths.resolveEventImage(ROOT, file);
   const baseName = path.basename(absPath);
   if (_aiFlight[baseName]) return "";
   _aiFlight[baseName] = true;
@@ -1449,13 +1484,13 @@ function scheduleNoPicRecapture(serial, evTs, devName) {
       const detailUrl2 = pubBase2 ? tokUrl(pubBase2 + "/detail?file=" + encodeURIComponent(fname2)) : "";
       console.log("[补拍] 补拍判定推送: " + devName + " AI=" + (j2 && j2.matched ? (j2.person ? "有人" : "无人") : (aiTxt2 ? "未识别" : "未判读")));
       pushTestTemplate(
-        "检测到" + devName + "有人员活动",
+        shortDevName(serial) + "-有人来了",
         new Date(evTs).toLocaleString("zh-CN", { hour12: false }),
-        devName,
+        shortDevName(serial) + "-有人来了",
         (detailUrl2 ? "点击查看现场照片与 AI 分析 👉" : "已拍到现场照片，内网穿透未开启暂点不开，稍后可在电脑看板查看"),
         detailUrl2,
         false,
-        { serial: serial, alarm: true, kw3: kw3b, kw4: "人形检测(补拍)", kw5: "✅ 有现场照片" }
+        { serial: serial, alarm: true, kw3: kw3b, kw4: "人形检测(补拍)", kw5: "✅ 有现场照片", tplId: ((cfg.wxTest || {}).templates || {})[placeKey(shortDevName(serial)) + "-有人来了"] || (cfg.wxTest || {}).templateId || "" }
       ).then(function (ok) {
         if (ok > 0) markEventPushed(serial, evTs, fname2);
         else clearPushPending(serial, evTs, fname2);
@@ -1467,13 +1502,13 @@ function scheduleNoPicRecapture(serial, evTs, devName) {
         const pubBase3 = String(((cfg.wxTest || {}).publicBase) || "").replace(/\/$/, "");
         const detailUrl3 = pubBase3 ? tokUrl(pubBase3 + "/today?serial=" + encodeURIComponent(serial)) : "";
         pushTestTemplate(
-          "检测到" + devName + "有人员活动",
+          shortDevName(serial) + "-有人来了",
           new Date(evTs).toLocaleString("zh-CN", { hour12: false }),
-          devName,
+          shortDevName(serial) + "-有人来了",
           (detailUrl3 ? "本次未取到照片，点击查看今日记录 👉" : "本次未取到照片（内网穿透未开启）"),
           detailUrl3,
           false,
-          { serial: serial, alarm: true, kw3: "⏳ AI未判读，详见看板", kw4: "人形检测", kw5: "❌ 未取到照片" }
+          { serial: serial, alarm: true, kw3: "⏳ AI未判读，详见看板", kw4: "人形检测", kw5: "❌ 未取到照片", tplId: ((cfg.wxTest || {}).templates || {})[placeKey(shortDevName(serial)) + "-有人来了"] || (cfg.wxTest || {}).templateId || "" }
         ).then(function (ok) {
           if (ok > 0) markEventPushed(serial, evTs, "");
           else clearPushPending(serial, evTs, "");
@@ -1703,6 +1738,18 @@ function deviceVillage(serial) {
   if (name.indexOf("双溪村") >= 0) return "双溪村";
   if (name.indexOf("木山村") >= 0) return "木山村";
   return "";
+}
+// 推送标题用的设备短名: 去掉型号后缀(木山村前门-PD1→木山村前门, 双溪村-CP1云台机→双溪村, 双溪村老家-C6H(当前离线)→双溪村老家); 查不到设备时用序列号
+function shortDevName(serial) {
+  const d = (cfg.devices || []).find(function (x) { return x.serial === serial; });
+  const name = d ? String(d.name) : String(serial || "");
+  const short = name.split("-")[0].trim();
+  return short || name || String(serial || "");
+}
+// 模板标题键用的地点归一: 双溪村/双溪村老家 归并为"双溪村"(模板数量有限, 同类地点共用一个标题前缀)
+function placeKey(short) {
+  const s = String(short || "");
+  return s.indexOf("双溪村") === 0 ? "双溪村" : s;
 }
 // 米家(爷爷老家)事件归属: 统一计入双溪村分组(日报/汇总/历史页共用)
 function eventVillage(e) {
@@ -1940,7 +1987,7 @@ async function pushTestTemplate(first, timeStr, deviceStr, remark, detailUrl, fo
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               touser: oid,
-              template_id: T.templateId,
+              template_id: opt.tplId || T.templateId, // tplId: 按"监控-事件"选的后台模板(动态标题), 未配回落默认模板
               url: detailUrl || "",
               data: {
                 first: { value: dear(oid) + first },
@@ -2242,14 +2289,16 @@ const TODAY_PAGE_HTML = "<!doctype html><html><head><meta charset=\"utf-8\">" +
   "<div id=\"list\"></div>" +
   "<div id='lb' class='lb'><img id='lbImg' src='' alt=''></div><div id='lbX' class='lb-x'>&#215;</div><div id='lbT' class='lb-t'>双击放大 &#183; 双指捏合缩放 &#183; 长按可保存</div>" +
   "<scr" + "ipt>" +
-  "var qs=new URLSearchParams(location.search);var qSerial=qs.get('serial')||'';var qVillage=qs.get('village')||'';" +
-  "var qp=[];if(qSerial)qp.push('serial='+encodeURIComponent(qSerial));if(qVillage)qp.push('village='+encodeURIComponent(qVillage));" +
+  "var qs=new URLSearchParams(location.search);var qSerial=qs.get('serial')||'';var qVillage=qs.get('village')||'';var qDate=qs.get('date')||'';" +
+  "function todayStr(){var d=new Date();return d.getFullYear()+'-'+(d.getMonth()+1)+'-'+d.getDate()}" +
+  "var qp=[];if(qSerial)qp.push('serial='+encodeURIComponent(qSerial));if(qVillage)qp.push('village='+encodeURIComponent(qVillage));if(qDate)qp.push('date='+encodeURIComponent(qDate));" +
+  "if(qDate){document.getElementById('tagAll').href='?date='+encodeURIComponent(qDate);document.getElementById('tagSX').href='?village=双溪村&date='+encodeURIComponent(qDate);document.getElementById('tagMS').href='?village=木山村&date='+encodeURIComponent(qDate)}" +
   "fetch('/api/today-events'+(qp.length?'?'+qp.join('&'):'')).then(function(r){return r.json()}).then(function(j){" +
-  "if(qVillage){document.querySelector('header').childNodes[0].nodeValue='📋 今日人员活动·'+qVillage}" +
+  "if(qDate&&qDate!==todayStr()){document.querySelector('header').childNodes[0].nodeValue='📋 '+qDate+'人员活动'}else if(qVillage){document.querySelector('header').childNodes[0].nodeValue='📋 今日人员活动·'+qVillage}" +
   "if(j.devName){document.querySelector('header').childNodes[0].nodeValue='📋 '+(j.isToday===false?'昨日':'今日')+'人员活动·'+j.devName}" +
-  "var sub0=document.getElementById('sub');if(j.date){var _pc=0;(j.items||[]).forEach(function(x){if(x.verdict==='有人')_pc++});sub0.textContent='📅 '+j.date+(j.isToday===false?'(回退显示)':'')+' · 共'+(j.count||0)+'次 · 有人'+_pc+'次'}" +
+  "var sub0=document.getElementById('sub');if(j.date){var _pc=0;(j.items||[]).forEach(function(x){if(x.verdict==='有人')_pc++});sub0.textContent='📅 '+j.date+(j.fallback?'(回退显示)':'')+' · 共'+(j.count||0)+'次 · 有人'+_pc+'次'}" +
   "var L=document.getElementById('list');" +
-  "if(!j.count){var e0=document.createElement('div');e0.className='card';e0.textContent='📭 今天暂无人员活动，一切平安 ✅ 📅(历史记录请在电脑看板查看)';L.appendChild(e0);return}" +
+  "if(!j.count){var e0=document.createElement('div');e0.className='card';e0.textContent=(qDate&&qDate!==todayStr()?'📭 '+qDate+' 当天暂无人员活动 ✅':'📭 今天暂无人员活动，一切平安 ✅ 📅(历史记录请在电脑看板查看)');L.appendChild(e0);return}" +
   "j.items.forEach(function(it){var d=document.createElement('div');d.className='card';" +
   "var r1=document.createElement('div');r1.className='row';" +
   "r1.innerHTML='<span class=tm>⏰ '+it.hhmm+'</span><span class=dev>'+it.dev+'</span>';" +
@@ -2419,13 +2468,13 @@ async function refreshTodayEvents() {
         // 的画面, 既白烧拉流额度又图文不符(2026-09-29 审查)。无自带截图才抓现况兜底。
         if (picUrl) {
           fname = capturename.captureFileName(dev.serial, ts, deviceVillage(dev.serial), true);
-          try { await client.downloadTo(picUrl, path.join(ROOT, "captures", fname)); }
+          try { await client.downloadTo(picUrl, path.join(capturepaths.captureSubdir(ROOT, dev.serial, ts), fname)); }
           catch (e1) { fname = ""; }
         }
         if (!fname) {
           try {
             fname = capturename.captureFileName(dev.serial, Date.now(), deviceVillage(dev.serial), false);
-            await hdcapture.captureHD(client, dev.serial, path.join(ROOT, "captures", fname));
+            await hdcapture.captureHD(client, dev.serial, path.join(capturepaths.captureSubdir(ROOT, dev.serial, Date.now()), fname));
           } catch (eHD) { fname = ""; }
         }
         pending.push({ key: key, rec: {
@@ -2601,7 +2650,7 @@ async function collectWindowEvents(startTs, endTs, village, serial) {
         let fname = "";
         if (picUrl && downloaded < 10) { // 每次查询最多补下10张图, 防止大窗口拖慢回复
           fname = capturename.captureFileName(dev.serial, ts, deviceVillage(dev.serial), true);
-          try { await client.downloadTo(picUrl, path.join(ROOT, "captures", fname)); downloaded++; }
+          try { await client.downloadTo(picUrl, path.join(capturepaths.captureSubdir(ROOT, dev.serial, ts), fname)); downloaded++; }
           catch (e1) { fname = ""; }
         }
         const typeCode = String(pickStr(a, ["alarmType", "type", "eventType"]) || "");
@@ -2822,22 +2871,24 @@ function buildDailyReportContent(evs, devLabels, village, kind) {
   const n = evs.length;
   const pub = (cfg.wxTest || {}).publicBase || "";
   // pubBase 为空(隧道未开)时不给url: 相对路径发到微信点了没反应, 文案如实说明(与实时推送同一规则)
-  const todayUrl = pub ? tokUrl(pub + "/today" + (village ? ("?village=" + encodeURIComponent(village)) : "")) : "";
+  // 2026-12-08 修: 日报/半日报卡片链接必须带日期(/today?date=), 否则隔天点开显示的是"今天"的记录
+  const reportDate = todayKey();
+  const todayUrl = pub ? tokUrl(pub + "/today?date=" + encodeURIComponent(reportDate) + (village ? "&village=" + encodeURIComponent(village) : "")) : "";
   // kind: "daily"=全天日报(默认), "half"=半日报(当天 00:00-12:00)
   const label = (kind === "half") ? "半日报" : "日报";
   const span = (kind === "half") ? "上午(00:00-12:00)" : "全天";
   let first, remark;
   if (!n) {
-    first = "📊 老家监控" + label;
-    remark = "今天平安无事 ✅ " + span + "无人员活动\n覆盖设备: " + devLabels.join(" / ") + (todayUrl ? "" : "\n（内网穿透未开启，详情请到电脑看板查看）");
+    first = "📊 老家监控" + label + "（" + reportDate + " 平安无事）";
+    remark = "📅 " + reportDate + " 平安无事 ✅ " + span + "无人员活动\n覆盖设备: " + devLabels.join(" / ") + (todayUrl ? "" : "\n（内网穿透未开启，详情请到电脑看板查看）");
   } else {
-    first = "📊 老家监控" + label + "（人员活动 " + n + " 次）";
+    first = "📊 老家监控" + label + "（" + reportDate + " 人员活动 " + n + " 次）";
     const lines = evs.slice(0, 6).map(function (e) {
       const aiOk = e.ai && String(e.ai).indexOf("(") !== 0;
       const aiBrief = aiOk ? String(e.ai).replace(/\s+/g, " ").slice(0, 28) : (String(e.title || "").slice(0, 28) || "（AI未判读）");
       return "⏰" + e.timeText + " " + e.name + "｜" + aiBrief;
     });
-    remark = lines.join("\n") + (n > 6 ? "\n... 共" + n + "次" : "") +
+    remark = "📅 " + reportDate + "\n" + lines.join("\n") + (n > 6 ? "\n... 共" + n + "次" : "") +
       "\n覆盖设备: " + devLabels.join(" / ") + "\n" +
       (todayUrl ? "点本消息看完整AI分析 👉" : "（内网穿透未开启，完整AI分析请到电脑看板查看）");
   }
@@ -2847,20 +2898,24 @@ let _reportBusy = { daily: false, half: false };
 let _reportRetry = { daily: 0, half: 0 };
 const REPORT_MAX_RETRIES = 5; // 最多重试5次
 
-// 取指定时段的人形事件: daily=当天全天(日报), half=当天 00:00-12:00(半日报)
-function reportPersonEvents(kind) {
+// 取 [mid,end) 窗口内的人形事件并映射为展示对象(日报与 /today?date= 回看共用)
+function personEventsForDay(mid, end) {
   const evts = loadEventsArr();
   const hidden = hiddenSerialSet();
-  const d = new Date();
-  const midnight = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const end = (kind === "half") ? (midnight + 12 * 3600e3) : (midnight + 86400e3);
   return evts.filter(function (e) {
-    return e.source !== "kanjia" && (e.ts || 0) >= midnight && (e.ts || 0) < end && isPersonLikeEvent(e) && !hidden.has(e.serial);
+    return e.source !== "kanjia" && (e.ts || 0) >= mid && (e.ts || 0) < end && isPersonLikeEvent(e) && !hidden.has(e.serial);
   }).map(function (e) {
     const t = new Date(e.ts || Date.now());
     const hh = ("0" + t.getHours()).slice(-2) + ":" + ("0" + t.getMinutes()).slice(-2);
     return { timeText: hh, name: e.name || e.serial || "", file: e.file || "", ai: String(e.ai || ""), title: String(e.title || ""), serial: e.serial || "", provider: e.provider || "", ezvizPic: e.ezvizPic || "" };
   }).sort(function (a, b) { return a.timeText < b.timeText ? -1 : 1; });
+}
+// 取指定时段的人形事件: daily=当天全天(日报), half=当天 00:00-12:00(半日报)
+function reportPersonEvents(kind) {
+  const d = new Date();
+  const midnight = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const end = (kind === "half") ? (midnight + 12 * 3600e3) : (midnight + 86400e3);
+  return personEventsForDay(midnight, end);
 }
 function todayPersonEvents() { return reportPersonEvents("daily"); }
 
@@ -3164,24 +3219,35 @@ const server = http.createServer(function (req, res) {
     try {
       const qSerial = u.searchParams.get("serial") || "";
       const qVillage = u.searchParams.get("village") || ""; // 分组过滤: 双溪村组打开日报链接只看该村的记录
+      const qDate = u.searchParams.get("date") || "";       // 日报卡片链接回看: /today?date=2026-12-7(不带日期时才是"今天")
       const byVillage = function (e) { return !qVillage || eventVillage(e) === qVillage; };
-      let evs = todayPersonEvents().filter(byVillage);
-      if (qSerial) evs = evs.filter(function (e) { return e.serial === qSerial; });
+      let evs;
       let displayDate = todayKey();
       let isToday = true;
-      if (!evs.length) {
-        const all = loadEventsArr().filter(function (e) { return e.source !== "kanjia" && isPersonLikeEvent(e) && (!qSerial || e.serial === qSerial) && byVillage(e); });
-        if (all.length) {
-          const latest = all[all.length - 1];
-          const lt = new Date(latest.ts || 0);
-          const dayMid = new Date(lt.getFullYear(), lt.getMonth(), lt.getDate()).getTime();
-          evs = all.filter(function (e) { return (e.ts || 0) >= dayMid; }).map(function (e) {
-            const t = new Date(e.ts || 0);
-            const hh = ("0" + t.getHours()).slice(-2) + ":" + ("0" + t.getMinutes()).slice(-2);
-            return { timeText: hh, name: e.name || e.serial || "", file: e.file || "", ai: String(e.ai || ""), title: String(e.title || ""), serial: e.serial || "", provider: e.provider || "", ezvizPic: e.ezvizPic || "" };
-          }).sort(function (a, b) { return a.timeText < b.timeText ? -1 : 1; });
-          displayDate = lt.getFullYear() + "-" + ("0" + (lt.getMonth() + 1)).slice(-2) + "-" + ("0" + lt.getDate()).slice(-2);
-          isToday = false;
+      let fallback = false; // 无date参数且今天无记录时回退显示最近有记录的一天
+      const mDate = qDate ? /(\d{4})-(\d{1,2})-(\d{1,2})/.exec(qDate) : null;
+      if (mDate) {
+        // 显式日期(日报卡片链接): 只取该天 00:00-24:00 的人形事件
+        const norm = mDate[1] + "-" + mDate[2] + "-" + mDate[3];
+        const midD = new Date(Number(mDate[1]), Number(mDate[2]) - 1, Number(mDate[3])).getTime();
+        evs = personEventsForDay(midD, midD + 86400e3).filter(byVillage);
+        if (qSerial) evs = evs.filter(function (e) { return e.serial === qSerial; });
+        displayDate = norm;
+        isToday = (norm === todayKey());
+      } else {
+        evs = todayPersonEvents().filter(byVillage);
+        if (qSerial) evs = evs.filter(function (e) { return e.serial === qSerial; });
+        if (!evs.length) {
+          const all = loadEventsArr().filter(function (e) { return e.source !== "kanjia" && isPersonLikeEvent(e) && (!qSerial || e.serial === qSerial) && byVillage(e); });
+          if (all.length) {
+            const latest = all[all.length - 1];
+            const lt = new Date(latest.ts || 0);
+            const dayMid = new Date(lt.getFullYear(), lt.getMonth(), lt.getDate()).getTime();
+            evs = personEventsForDay(dayMid, dayMid + 86400e3).filter(byVillage);
+            displayDate = lt.getFullYear() + "-" + ("0" + (lt.getMonth() + 1)).slice(-2) + "-" + ("0" + lt.getDate()).slice(-2);
+            isToday = false;
+            fallback = true;
+          }
         }
       }
       const qDevName = qSerial ? (((cfg.devices || []).find(function (d) { return d.serial === qSerial; }) || {}).name || qSerial) : "";
@@ -3232,7 +3298,7 @@ const server = http.createServer(function (req, res) {
         };
       });
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ date: displayDate, count: items.length, isToday: isToday, devName: qDevName, items: items }));
+      res.end(JSON.stringify({ date: displayDate, count: items.length, isToday: isToday, fallback: fallback, devName: qDevName, items: items }));
     } catch (eT) {
       res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ err: eT.message }));
@@ -3552,7 +3618,7 @@ const server = http.createServer(function (req, res) {
       let origPath;
       if (origFn.startsWith("push/")) origPath = path.join(PUSH_DIR, safeDecodeUri(origFn.slice(5)) || "");
       else if (origFn.startsWith("motion/")) origPath = path.join(MOTION_DIR, safeDecodeUri(origFn.slice(7)) || "");
-      else origPath = path.join(ROOT, "captures", origFn);
+      else origPath = capturepaths.resolveEventImage(ROOT, origFn);
       const origBase = path.basename(origPath);
       if (!capturename.safeImageName(origBase)) { res.writeHead(403); res.end(""); return; }
       if (!fs.existsSync(origPath)) { res.writeHead(404); res.end("not found"); return; }
@@ -3616,7 +3682,7 @@ const server = http.createServer(function (req, res) {
     }
     // 原图
     if (!capturename.safeImageName(fn)) { res.writeHead(403); res.end(""); return; }
-    fs.readFile(path.join(ROOT, "captures", fn), function (err, buf) {
+    fs.readFile(capturepaths.resolveEventImage(ROOT, fn), function (err, buf) {
       if (err) { res.writeHead(404); res.end("not found"); return; }
       res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=604800, immutable" });
       res.end(buf);
@@ -3939,9 +4005,11 @@ async function checkDiskSpace() {
 
     if (freeGB < warnGB || freePct < warnPct) {
       console.log("[磁盘告警] ⚠️ captures 所在磁盘剩余不足: " + freeGB.toFixed(1) + " GB / " + freePct.toFixed(1) + "%（阈值: " + warnGB + "GB 或 " + warnPct + "%），请及时上传云盘备份并清理！");
-      // 微信推送提醒: 每天最多1次
+      // 微信推送提醒: 每天最多1次; storage.diskWarnPush=false 时只记日志不推微信(2026-11-28 应东哥要求关闭每天午夜的磁盘告警推送)
       const today = new Date().toLocaleDateString("zh-CN");
-      if (_diskWarnDay !== today) {
+      if ((cfg.storage || {}).diskWarnPush === false) {
+        // 开关关闭: 不推微信, 上方每小时日志仍会记录磁盘状态
+      } else if (_diskWarnDay !== today) {
         _diskWarnDay = today;
         const msg = "⚠️ 监控磁盘空间不足\n\n剩余: " + freeGB.toFixed(1) + " GB（" + freePct.toFixed(1) + "%）\n阈值: " + warnGB + "GB / " + warnPct + "%\n\n请尽快上传云盘备份 captures/ 目录后清理旧文件";
         // 复用日报推送通道(force=true 绕过时段限制, 确保告警必达), 推送到全员

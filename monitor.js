@@ -16,6 +16,7 @@ const { judgePerson } = require("./lib/judge"); // 判人逻辑唯一实现(与 
 const capturename = require("./lib/capturename"); // 抓图文件名: {村名}_{日期}_{序列号}[_p].jpg
 const store = require("./lib/store"); // events.json 跨进程事务存储(与 webapp/webhook 共用同一把锁)
 const hdcapture = require("./lib/hdcapture"); // 高清抓图: 主码流截帧, 失败回落原抓图接口
+const capturepaths = require("./lib/capturepaths"); // captures 路径统一解析: <序列号>/<日期>/ 新结构
 
 const ROOT = __dirname;
 const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "config.json"), "utf8"));
@@ -43,7 +44,7 @@ function deviceVillage(serial) {
 
 async function grab(serial) {
   console.log("[" + ts() + "] 抓图 " + devName(serial) + " ...");
-  const file = path.join(ROOT, "captures", capturename.captureFileName(serial, Date.now(), deviceVillage(serial), false));
+  const file = path.join(capturepaths.captureSubdir(ROOT, serial, Date.now()), capturename.captureFileName(serial, Date.now(), deviceVillage(serial), false));
   // 高清抓图: 主码流截帧(3200x1800), 失败自动回落原抓图接口(768x432)
   const meta = await hdcapture.captureHD(client, serial, file);
   const bytes = fs.statSync(file).size;
@@ -123,7 +124,7 @@ async function analyzeAndPush(serial, file, extraTitle, opts) {
 
   if (shouldPush) {
     // 带上serial: 推送通道按设备所属村做分组过滤(双溪村组只收双溪村/同事组不推)
-    const pr = await push(cfg.push, (extraTitle || "摄像头动态") + " - " + devName(serial), conclusion, { imageFile: file, serial: serial });
+    const pr = await push(cfg.push, (deviceVillage(serial) || devName(serial)) + "-" + (extraTitle || "摄像头动态"), conclusion, { imageFile: file, serial: serial });
     if (!pr.skipped) console.log("  推送: " + (pr.ok ? "成功" : "失败 " + (pr.reason || "")));
   } else {
     console.log("  （未推送）");

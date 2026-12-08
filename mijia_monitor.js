@@ -121,7 +121,8 @@ async function buildRecord(unit, existIds, isBackfill) {
 // 米家报警推送名单: 从 config.json 的 mijiaPushOpenids 读取(含 openid, 不入库)
 const MIJIA_PUSH_LIST = CFG.mijiaPushOpenids || [];
 async function pushOne(rec) {
-  const title = "爷爷老家 · " + rec.labels.join("/");
+  const evLabel = (rec.labels || []).indexOf("有人移动") >= 0 ? "有人来了" : "画面变动"; // 与萤石侧事件词对齐
+  const title = "爷爷老家-" + evLabel; // 标题即模板标题(后台按"爷爷老家-有人来了/画面变动"建模板)
   const body = "时间：" + rec.time + "\n类型：" + rec.labels.join("、") +
     (rec.desc ? "\n备注：" + rec.desc : "") + "\n地点：爷爷老家";
   const imgFile = rec.hdFile || rec.imgFile || "";
@@ -135,9 +136,10 @@ async function pushOne(rec) {
       detailUrl = pubBase + "/detail?file=" + encodeURIComponent("mijia/" + imgFile);
       if (TOKEN) detailUrl += "&token=" + encodeURIComponent(TOKEN);
     }
-    const n = await pushLib.pushTestTemplate(title, rec.time, "爷爷老家", body, detailUrl, false, {
+    const n = await pushLib.pushTestTemplate(title, rec.time, title, body, detailUrl, false, { // keyword2=监控-事件, 与标题一致
       allowOid: function(oid) { return MIJIA_PUSH_LIST.some(function(x) { return x.oid === oid; }); },
       serial: "",
+      tplId: ((CFG.wxTest || {}).templates || {})["爷爷老家-" + evLabel] || (CFG.wxTest || {}).templateId || "",
       kw3: "设备端侦测",
       kw4: rec.labels.join("、").slice(0, 20),
       kw5: "点击详情查看现场"

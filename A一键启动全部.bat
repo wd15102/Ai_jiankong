@@ -29,13 +29,14 @@ if exist "data\monitor.pid" (
     for /f %%p in (data\monitor.pid) do taskkill /F /PID %%p >nul 2>&1
 )
 timeout /t 2 /nobreak >nul
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'webhook\.js|webapp\.js|monitor\.js|mijia_monitor\.js' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'webhook\.js|webapp\.js|monitor\.js|mijia_monitor\.js|philips_monitor\.js' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 
 echo [3/4] 启动服务...
 start "AI-Monitor-Wx" /min cmd /c "node webhook.js >> data\webhook_run.log 2>&1"
 start "AI-Monitor-Web" /min cmd /c "node webapp.js --cfg config.json >> data\webapp_run.log 2>&1"
 start "AI-Monitor-Monitor" /min cmd /c "node monitor.js watch >> data\monitor_run.log 2>&1"
 start "AI-Monitor-Mijia" /min cmd /c "node mijia_monitor.js >> data\mijia_run.log 2>&1"
+start "AI-Monitor-Philips" /min cmd /c "node philips_monitor.js >> data\philips_run.log 2>&1"
 timeout /t 3 /nobreak >nul
 
 echo [4/4] 健康检查...

@@ -248,6 +248,7 @@ footer{padding:14px 24px;color:#5f6b78;font-size:12px;border-top:1px solid var(-
     <button class="tab" data-tab="push">📨 萤石推送记录</button>
     <button class="tab" data-tab="person">👤 有人记录</button>
     <button class="tab" data-tab="mijia">🏠 米家推送记录</button>
+    <button class="tab" data-tab="philips">🐔 秀萍鸡笼</button>
   </nav>
 </header>
 <div class="stats-bar" id="statsBar">
@@ -389,6 +390,36 @@ footer{padding:14px 24px;color:#5f6b78;font-size:12px;border-top:1px solid var(-
   </div>
   <div id="mijiaGroups"><div class="empty">加载中...</div></div>
 </section>
+<section class="push-page" id="page-philips" style="display:none">
+  <div class="push-header">
+    <h2>🐔 秀萍鸡笼</h2>
+    <div class="push-actions">
+      <button class="btn" id="btnRefreshPhilips">🔄 刷新</button>
+      <span class="hint">飞利浦IoT摄像头 · 人形检测 / 移动侦测 · 图片永久保存本机</span>
+    </div>
+  </div>
+  <div class="push-stats" id="philipsStats"></div>
+  <div class="push-filters" id="philipsFilters">
+    <span class="f-label">类型</span>
+    <button class="pfb on" data-pf="all">全部</button>
+    <button class="pfb" data-pf="人形检测">人形检测</button>
+    <button class="pfb" data-pf="移动侦测">移动侦测</button>
+    <span class="f-sep"></span>
+    <span class="f-label">推送</span>
+    <button class="pfb on" data-ppf="all">全部</button>
+    <button class="pfb" data-ppf="yes">已推送</button>
+    <button class="pfb" data-ppf="no">未推送</button>
+    <span class="f-sep"></span>
+    <span class="f-label">时间</span>
+    <button class="pfb on" data-pdf="all">全部</button>
+    <button class="pfb" data-pdf="today">今日</button>
+    <button class="pfb" data-pdf="yesterday">昨日</button>
+    <input type="date" id="philipsDatePick" class="date-input" title="选择任意日期查看当天报警">
+    <span class="f-sep"></span>
+    <span class="f-info" id="philipsFilterInfo"></span>
+  </div>
+  <div id="philipsGroups"><div class="empty">加载中...</div></div>
+</section>
 <div class="new-alert" id="newAlert" onclick="this.classList.remove('show')">🔔 检测到新报警！点击查看</div>
 <div class="lightbox" id="pushLightbox" onclick="if(event.target===this)closePushPic()">
   <button class="lb-close" onclick="closePushPic()" title="关闭 (Esc)">×</button>
@@ -433,6 +464,7 @@ footer{padding:14px 24px;color:#5f6b78;font-size:12px;border-top:1px solid var(-
 })();
 var currentPerson = "all";
 var currentDevice = "BK2385850";
+var noLive = {};  // devices without live view (philips)
 var currentModel = "zhipu";
 var currentFile = "";
 
@@ -473,10 +505,12 @@ function switchTab(name){
   $("page-push").style.display = name === "push" ? "block" : "none";
   $("page-person").style.display = name === "person" ? "block" : "none";
   $("page-mijia").style.display = name === "mijia" ? "block" : "none";
+  $("page-philips").style.display = name === "philips" ? "block" : "none";
   Array.prototype.forEach.call(document.querySelectorAll(".tab"), function(b){ b.classList.toggle("on", b.getAttribute("data-tab") === name); });
   if (name === "push") { buildDeviceSpecificButtons(); loadPushLog(1); }
   if (name === "person") loadPersonRecords();
   if (name === "mijia") loadMijia();
+  if (name === "philips") loadPhilips();
 }
 
 // ---------- 米家推送记录 ----------
@@ -573,6 +607,96 @@ function openMijiaPic(idx){
   _lbVideoUrl = e.videoUrl || "";
   $("lbImg").src = e.pic || "";
   $("lbInfo").textContent = (e.time || "") + " · " + (e.labels || []).join("/") + (_lbVideoUrl ? " · 📹 9s现场视频" : "");
+  lbResetVideo();
+  if (_lbVideoUrl) $("lbPlayBtn").style.display = "flex"; // 有视频: 显示播放按钮
+  if (!e.pic && _lbVideoUrl) $("lbImg").style.display = "none"; // 无图但有视频: 直接展示视频入口
+  $("pushLightbox").classList.add("open");
+}
+// ---------- 秀萍鸡笼(飞利浦) ----------
+let _philipsEvents = [], _philipsTypeFilter = "all", _philipsPushFilter = "all", _philipsDateFilter = "all", PHILIPS_ITEMS = [];
+async function loadPhilips(){
+  const box = $("philipsGroups");
+  try {
+    const r = await fetch("/api/philips-events?limit=500");
+    const j = await r.json();
+    _philipsEvents = j.events || [];
+  } catch(e){ box.innerHTML = '<div class="empty">加载失败: ' + esc(e.message) + '</div>'; return; }
+  renderPhilips();
+}
+function philipsDay(e){
+  const m = String(e.time || "").match(/(\d{4})\/(\d{2})\/(\d{2})/);
+  return m ? (m[1] + "-" + m[2] + "-" + m[3]) : "";
+}
+function philipsDateStr(off){
+  const d = new Date(Date.now() + off * 86400000);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+function renderPhilips(){
+  const box = $("philipsGroups");
+  let arr = _philipsEvents.slice();
+  if (_philipsTypeFilter !== "all") arr = arr.filter(function(e){ return e.title === _philipsTypeFilter; });
+  if (_philipsPushFilter === "yes") arr = arr.filter(function(e){ return e.pushed; });
+  else if (_philipsPushFilter === "no") arr = arr.filter(function(e){ return !e.pushed; });
+  if (_philipsDateFilter === "today") arr = arr.filter(function(e){ return philipsDay(e) === philipsDateStr(0); });
+  else if (_philipsDateFilter === "yesterday") arr = arr.filter(function(e){ return philipsDay(e) === philipsDateStr(-1); });
+  else if (_philipsDateFilter !== "all") arr = arr.filter(function(e){ return philipsDay(e) === _philipsDateFilter; });
+  $("philipsFilterInfo").textContent = "共 " + _philipsEvents.length + " 条 / 当前 " + arr.length + " 条";
+  const pushedCount = _philipsEvents.filter(function(e){ return e.pushed; }).length;
+  const personCount = _philipsEvents.filter(function(e){ return e.person; }).length;
+  $("philipsStats").innerHTML = '<div class="stat-card"><div class="val">' + _philipsEvents.length + '</div><div class="label">报警总数</div></div>'
+    + '<div class="stat-card"><div class="val highlight">' + personCount + '</div><div class="label">人形检测</div></div>'
+    + '<div class="stat-card"><div class="val">' + pushedCount + '</div><div class="label">已推送微信</div></div>'
+    + '<div class="stat-card"><div class="val safe">' + (_philipsEvents.length - pushedCount) + '</div><div class="label">仅记录</div></div>';
+  if (!arr.length) { box.innerHTML = '<div class="empty">暂无秀萍鸡笼报警记录</div>'; return; }
+  // 按类型分组
+  const groups = {};
+  arr.forEach(function(e){
+    const key = e.title || "其它";
+    (groups[key] = groups[key] || []).push(e);
+  });
+  const gk = Object.keys(groups).sort(function(a, b){
+    const rank = function(k){ return k === "人形检测" ? 0 : 1; };
+    return rank(a) - rank(b);
+  });
+  let html = "";
+  PHILIPS_ITEMS = [];
+  gk.forEach(function(k){
+    const items = groups[k].slice().sort(function(a, b){ return (b.ts || 0) - (a.ts || 0); });
+    html += '<div class="push-group">' +
+      '<div class="push-group-head" onclick="this.parentNode.classList.toggle(\'collapsed\')">' +
+        '<span class="toggle">▼</span>' +
+        '<span class="name">' + esc(k) + '<span class="code">' + esc(k) + '</span></span>' +
+        '<span class="count">' + items.length + ' 条</span>' +
+      '</div>' +
+      '<div class="push-rows">';
+    items.forEach(function(e){
+      const idx = PHILIPS_ITEMS.length;
+      PHILIPS_ITEMS.push(e);
+      const fake = {
+        time: e.time || "",
+        name: "秀萍鸡笼",
+        title: e.title || "",
+        person: e.person === true,
+        provider: "设备端",
+        ai: "",
+        pushed: e.pushed === true,
+        file: e.file || "",
+        serial: "philips",
+        veh: 0,
+        videoUrl: e.videoUrl || ""
+      };
+      html += renderMonitorCard(fake, idx, e.pic, "openPhilipsPic", "philips");
+    });
+    html += '</div></div>';
+  });
+  box.innerHTML = html;
+}
+function openPhilipsPic(idx){
+  const e = PHILIPS_ITEMS[idx];
+  if (!e) return;
+  _lbVideoUrl = e.videoUrl || "";
+  $("lbImg").src = e.pic || "";
+  $("lbInfo").textContent = (e.time || "") + " · " + (e.title || "") + (e.person ? " · 有人" : "") + (_lbVideoUrl ? " · 📹 现场视频" : "");
   lbResetVideo();
   if (_lbVideoUrl) $("lbPlayBtn").style.display = "flex"; // 有视频: 显示播放按钮
   if (!e.pic && _lbVideoUrl) $("lbImg").style.display = "none"; // 无图但有视频: 直接展示视频入口
@@ -732,9 +856,10 @@ function renderMonitorCard(e, idx, picUrl, onPicClick, context){
 async function pushSingle(i){
   var btn = document.querySelector('.push-btn[data-idx="' + i + '"]');
   var context = btn ? (btn.getAttribute("data-context") || "history") : "history";
-  var items = context === "person" ? PERSON_ITEMS : (context === "push" ? PUSH_ITEMS : (context === "mijia" ? MIJIA_ITEMS : HISTORY_ITEMS));
+  var items = context === "person" ? PERSON_ITEMS : (context === "push" ? PUSH_ITEMS : (context === "mijia" ? MIJIA_ITEMS : (context === "philips" ? PHILIPS_ITEMS : HISTORY_ITEMS)));
   var e = items[i]; if (!e) return;
   if (context === "mijia"){ alert("米家报警由监控进程自动推送（仅有人移动 / 画面变动两类）"); return; }
+  if (context === "philips"){ alert("飞利浦报警由 philips_monitor.js 自动推送（仅人形检测推微信）"); return; }
   if (btn){ btn.textContent = "推送中..."; btn.disabled = true; btn.style.opacity = "0.6"; }
   try {
     var d = await (await fetch("/api/push-single", {
@@ -1265,7 +1390,8 @@ async function loadDevices(){
     for (var i = 0; i < list.length; i++){
       var opt = document.createElement("option");
       opt.value = list[i].serial;
-      opt.textContent = list[i].name + (list[i].watch ? "" : "（未启用）");
+      opt.textContent = list[i].name + (list[i].philips ? "（不支持实时画面）" : (list[i].watch ? "" : "（未启用）"));
+      if (list[i].philips) noLive[list[i].serial] = true;
       sel.appendChild(opt);
     }
     if (list.length > 0) {
@@ -1323,6 +1449,11 @@ $("autoRefreshBtn").addEventListener("click", function(){
 });
 
 async function capture(force){
+  // 飞利浦(鸡笼)无开放实时画面接口: 友好提示, 不去调 /api/capture 吃报错
+  if (typeof noLive !== "undefined" && noLive[currentDevice]) {
+    $("liveStatus").textContent = "📡 飞利浦摄像头暂无开放实时画面接口，可在「🐔 秀萍鸡笼」标签页查看报警截图";
+    return;
+  }
   var btn = $("btnCapture"); btn.disabled = true;
   $("liveImg").style.display = "none";
   setBusy("正在抓图...", true);
@@ -1565,6 +1696,7 @@ Array.prototype.forEach.call(document.querySelectorAll(".tab"), function(b){
 });
 $("btnRefreshPush").addEventListener("click", function(){ loadPushLog(1); });
   $("btnRefreshMijia").addEventListener("click", function(){ loadMijia(); });
+$("btnRefreshPhilips").addEventListener("click", function(){ loadPhilips(); });
   Array.prototype.forEach.call(document.querySelectorAll("#mijiaFilters [data-mf]"), function(b){
     b.addEventListener("click", function(){
       _mijiaTypeFilter = b.getAttribute("data-mf");
@@ -1592,6 +1724,33 @@ $("btnRefreshPush").addEventListener("click", function(){ loadPushLog(1); });
     _mijiaDateFilter = mdp.value || "all";
     Array.prototype.forEach.call(document.querySelectorAll("#mijiaFilters [data-mdf]"), function(x){ x.classList.toggle("on", x.getAttribute("data-mdf") === "all" && _mijiaDateFilter === "all"); });
     renderMijia();
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#philipsFilters [data-pf]"), function(b){
+    b.addEventListener("click", function(){
+      _philipsTypeFilter = b.getAttribute("data-pf");
+      Array.prototype.forEach.call(document.querySelectorAll("#philipsFilters [data-pf]"), function(x){ x.classList.toggle("on", x === b); });
+      renderPhilips();
+    });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#philipsFilters [data-ppf]"), function(b){
+    b.addEventListener("click", function(){
+      _philipsPushFilter = b.getAttribute("data-ppf");
+      Array.prototype.forEach.call(document.querySelectorAll("#philipsFilters [data-ppf]"), function(x){ x.classList.toggle("on", x === b); });
+      renderPhilips();
+    });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#philipsFilters [data-pdf]"), function(b){
+    b.addEventListener("click", function(){
+      _philipsDateFilter = b.getAttribute("data-pdf");
+      Array.prototype.forEach.call(document.querySelectorAll("#philipsFilters [data-pdf]"), function(x){ x.classList.toggle("on", x === b); });
+      renderPhilips();
+    });
+  });
+  var pdp = $("philipsDatePick");
+  if (pdp) pdp.addEventListener("change", function(){
+    _philipsDateFilter = pdp.value || "all";
+    Array.prototype.forEach.call(document.querySelectorAll("#philipsFilters [data-pdf]"), function(x){ x.classList.toggle("on", x.getAttribute("data-pdf") === "all" && _philipsDateFilter === "all"); });
+    renderPhilips();
   });
 // 必须包一层: 直接传 loadPersonRecords 会把 click Event 当成 append=true,
   // 表现为"点刷新变成了往下翻页", 且 hasMore 为 false 时点了完全没反应

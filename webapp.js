@@ -14,6 +14,7 @@ const hdcapture = require("./lib/hdcapture"); // 高清抓图: 主码流截帧, 
 const { push, pushTestTemplate } = require("./lib/push"); // 消息推送: 单用户推送 /api/push-single 端点用
 const capturename = require("./lib/capturename"); // 抓图文件名: {村名}_{日期}_{序列号}[_p].jpg
 const videoserve = require("./lib/videoserve"); // 米家报警视频静态服务(Range 分片播放)
+const capturepaths = require("./lib/capturepaths"); // captures 路径统一解析: <序列号>/<日期>/ 新结构 + 旧路径回退
 
 const ROOT = __dirname;
 const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "config.json"), "utf8"));
@@ -664,7 +665,7 @@ async function doCapture(serial, forceNew) {
   }
   // 高清抓图: 主码流截帧(3200x1800), 失败自动回落原抓图接口(768x432)
   const fname = capturename.captureFileName(serial, Date.now(), deviceVillage(serial), false);
-  const file = path.join(ROOT, "captures", fname);
+  const file = path.join(capturepaths.captureSubdir(ROOT, serial, Date.now()), fname);
   await hdcapture.captureHD(client, serial, file);
   return { file: path.basename(file), time: new Date().toLocaleString("zh-CN",{hour12:false}), url: "/captures/" + path.basename(file), serial: serial, name: devName(serial), cached: false, hd: true };
   })();
@@ -674,7 +675,7 @@ async function doCapture(serial, forceNew) {
 
 async function doAnalyze(serial, modelName, existFile) {
   let cap;
-  if (existFile && fs.existsSync(path.join(ROOT, "captures", existFile))) {
+  if (existFile && fs.existsSync(capturepaths.resolveEventImage(ROOT, existFile))) {
     cap = { file: existFile, time: "当前画面", serial: serial, name: devName(serial) };
   } else {
     cap = await doCapture(serial, true);
@@ -687,7 +688,7 @@ async function doAnalyze(serial, modelName, existFile) {
   }
   if (!selected) throw new Error("未找到可用模型");
   const singleCfg = Object.assign({}, cfg.ai, { providers: [selected] });
-  const r = await analyzeImage(singleCfg, path.join(ROOT, "captures", cap.file));
+  const r = await analyzeImage(singleCfg, capturepaths.resolveEventImage(ROOT, cap.file));
   if (!r.ok) throw new Error(r.reason);
   const j = judgePerson(r.content);
   if (!j.matched) console.log("[AI] 结论无法解析(依据=" + j.source + "), 已标记: " + r.content.replace(/\s+/g, " ").slice(0, 60));
@@ -875,7 +876,7 @@ function makeHandler() {
     }
     if (req.method === "GET" && p === "/api/devices") {
       const devs = (cfg.devices || []).filter(function(d){ return !d.hidden; })
-        .map(function(d){ return { serial: d.serial, name: d.name, watch: !!d.watch, ptz: !!d.ptz }; });
+        .map(function(d){ return { serial: d.serial, name: d.name, watch: !!d.watch, ptz: !!d.ptz, philips: !!d.philips }; });
       sendJson(res, 200, { devices: devs });
       return;
     }
@@ -1041,6 +1042,23 @@ function makeHandler() {
       });
       return;
     }
+    if (req.method === "GET" && p === "/api/philips-events") {
+      let arr = [];
+      try { arr = JSON.parse(fs.readFileSync(path.join(ROOT, "data", "events.json"), "utf8")) || []; } catch (e) {}
+      arr = arr.filter(function(e) { return e.source === "philips"; });
+      arr = arr.slice();
+      const limit = parseInt(u.searchParams.get("limit") || "200", 10);
+      arr = arr.slice(0, Math.max(1, Math.min(1000, limit)));
+      sendJson(res, 200, {
+        count: arr.length,
+        events: arr.map(function(e) {
+          const pic = e.file ? ("/captures/" + e.file) : "";
+          const videoUrl = e.video ? ("/videos/philips/" + e.video) : "";
+          return Object.assign({}, e, { pic: pic, videoUrl: videoUrl });
+        })
+      });
+      return;
+    }
     if (req.method === "GET" && p === "/api/capture") {
       (async function() {
         try { sendJson(res, 200, await doCapture(u.searchParams.get("serial"), u.searchParams.get("force") === "1")); }
@@ -1108,7 +1126,7 @@ function makeHandler() {
       }
       const name = path.basename(rel); // basename 兜底防路径穿越
       if (!capturename.safeImageName(name)) { res.writeHead(400); res.end(""); return; }
-      fs.readFile(path.join(dir, name), function(err, buf) {
+      fs.readFile(capturepaths.resolveEventImage(ROOT, name), function(err, buf) {
         if (err) { res.writeHead(404); res.end(""); return; }
         res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "max-age=600" });
         res.end(buf);
@@ -1130,7 +1148,12 @@ function makeHandler() {
           const serial = d.serial || "";
           const ai = d.ai || "";
           const person = d.person;
-          const title = d.title || (person === true ? "有人" : person === false ? "无人" : "监控") + " · " + (serial || "");
+          // 标题格式统一"监控-事件"(2026-12-03 东哥要求): 设备短名-事件, 如"木山村前门-有人移动"
+          const _place = String(d.name || serial || "监控").split("-")[0].trim() || "监控";
+          const _ev = d.title || (person === true ? "有人来了" : person === false ? "无人" : "监控");
+          const title = _place + "-" + _ev;
+          const _tplKey = (String(_place).indexOf("双溪村") === 0 ? "双溪村" : _place) + "-" + _ev;
+          const _tplId = ((cfg.wxTest || {}).templates || {})[_tplKey] || (cfg.wxTest || {}).templateId || "";
           const time = d.time || new Date().toLocaleString("zh-CN", { hour12: false });
           const devName = d.name || serial || "";
           // 构造完整字段(与 webhook.js pushTestTemplate 调用保持一致)
@@ -1153,7 +1176,7 @@ function makeHandler() {
           else if (pubBase) detailUrl = pubBase + "/today" + (serial ? "?serial=" + encodeURIComponent(serial) : "");
           const remark = detailUrl ? (file ? "点击查看现场照片与 AI 分析 👉" : "本次未取到照片，点击查看今日记录 👉") : "本次未取到照片（内网穿透未开启）";
           // 调用 pushTestTemplate 只推给 selfOpenid
-          const r = await pushTestTemplate(title, time, devName, remark, detailUrl, true, { allowOid: function(oid) { return oid === selfOpenid; }, serial: serial, kw3: kw3, kw4: kw4, kw5: kw5 });
+          const r = await pushTestTemplate(title, time, title, remark, detailUrl, true, { allowOid: function(oid) { return oid === selfOpenid; }, serial: serial, kw3: kw3, kw4: kw4, kw5: kw5, tplId: _tplId }); // keyword2=监控-事件; tplId=按事件选的后台模板
           if (!r) { sendJson(res, 500, { error: "推送失败" }); return; }
           // 推送成功后更新 pushed 字段
           if (file) {
