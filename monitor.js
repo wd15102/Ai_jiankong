@@ -49,7 +49,7 @@ async function grab(serial) {
   const meta = await hdcapture.captureHD(client, serial, file);
   const bytes = fs.statSync(file).size;
   console.log("  已保存 captures/" + path.basename(file) + " (" + (bytes / 1024).toFixed(1) + " KB)" +
-    (meta.hd ? " 高清" + meta.w + "x" + meta.h : " 普清(回落原接口)"));
+    (meta.hd ? " 高清" + meta.w + "x" + meta.h : " App抓图" + (meta.app ? " " + meta.w + "x" + meta.h : "")));
   return file;
 }
 
@@ -148,7 +148,7 @@ async function analyzeAndPush(serial, file, extraTitle, opts) {
 
 async function cmdStatus() {
   await client.getToken();
-  console.log("accessToken 获取并缓存成功 ✓");
+  console.log("App session 校验成功 ✓");
   const dl = await client.deviceList();
   if (dl.code !== "200") throw new Error("设备列表失败: " + dl.msg);
   console.log("账号下共 " + (dl.data || []).length + " 台设备:");
@@ -212,12 +212,7 @@ async function cmdWatch(sec) {
         // 配额类失败退避中(10028抓图次数超限/9048取流超限): 未到冷却点静默跳过, 不硬试
         const bk = (state.captureBackoff || {})[t.serial];
         if (bk && bk.nextOk && Date.now() < bk.nextOk) continue;
-        // 抓图接口**当日配额**已耗尽(hdcapture 记的跨进程标记, 见 lib/hdcapture.js CAPTURE_QUOTA_FILE):
-        // 10028 按自然日重置, 当天再怎么试都必然失败 → 直接整轮跳过, 不再逐设备硬试刷屏。
-        // ⚠️ 注意**不要**在这里因为 9048 退避就跳过(2026-10-09 修正): 9048 是并发观看限制,
-        // 只影响拉流截帧那一步, 单次快照抓图不受影响。2026-10-08 我把两者一起挡了,
-        // 结果退避期间(10 分钟一轮递增)巡检整轮白跑, 存档图白白缺失。
-        if (hdcapture.captureQuotaExhausted()) continue;
+        // (2026-12-20 原 10028 抓图配额逻辑已随开放平台关闭删除 —— App 私有抓图无该配额)
         // 抓图间隔控制: 距上次存档不足 CAPTURE_MIN_MS 则跳过本轮, 避免高频拉流截帧刷爆带宽
         const lastCap = (state.lastCapture || {})[t.serial] || 0;
         if (Date.now() - lastCap < CAPTURE_MIN_MS) continue;

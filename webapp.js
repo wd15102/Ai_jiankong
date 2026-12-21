@@ -151,6 +151,8 @@ const PUSH_TYPE_NAMES = {
   "intelligentDetection": "智能检测", "SmartHumanDet": "人形检测", "AI": "AI算法结果", "agent": "AI算法结果",
   "VMD": "视频移动侦测", "motiondetect": "移动侦测", "pet_detection": "宠物侦测", "PetDetection": "宠物侦测",
   "SmartVehicleDet": "车辆检测", "VehicleDet": "车辆检测", "CarDet": "车辆检测",
+  "15003": "宠物侦测", "15008": "异声侦测", "15010": "有人出现", "10120": "有人出现",
+  "15510": "人形检测", "15520": "人形检测",
   "storage_status": "存储状态"
 };
 function pushTypeName(type) {
@@ -236,6 +238,8 @@ function pushDayOffset(off) {
 function normPushTime(s) {
   const raw = String(s == null ? "" : s);
   if (!raw) return "";
+  // App 轮询条目的历史遗留: 13 位毫秒数字串(2026-12-20 前的存量记录)
+  if (/^\d{13}$/.test(raw)) { const d0 = new Date(Number(raw)); if (!isNaN(d0.getTime())) return d0.getFullYear() + "/" + (d0.getMonth() + 1) + "/" + d0.getDate() + " " + ("0" + d0.getHours()).slice(-2) + ":" + ("0" + d0.getMinutes()).slice(-2) + ":" + ("0" + d0.getSeconds()).slice(-2); }
   // 已经是 "YYYY/M/D HH:mm:ss" 形态就直接截断, 避免时区偏移把时间改掉
   const zh = raw.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})/);
   if (zh) return zh[1] + "/" + Number(zh[2]) + "/" + Number(zh[3]) + " " + zh[4] + ":" + zh[5] + ":" + zh[6];
@@ -313,7 +317,8 @@ function buildPushGroups(limit, offset, typeFilter, deviceFilter, personFilter, 
       else if (kind === "pet") key = "pet";
       else continue; // abnormal_voice 等非人物活动类型
     }
-    else if (rawType === "motiondetect" || rawType === "10002") key = "motiondetect";
+    else if (rawType === "motiondetect" || rawType === "10002" || rawType === "15008") key = "motiondetect"; // 15008 异声并入移动侦测组(文本显示「有异声」)
+    else if (rawType === "15003" || /pet/i.test(rawType)) key = "pet"; // App 数字码: 15003 宠物出现
     else if (HUMAN_TYPES.test(rawType)) key = "human";
     // 兜底: 155xx 报警码(15504 人形检测 / 15506 人形侦测 / 15505 区域入侵…)。这两台设备当前
     // 不推 155 码(2026-10-08 实测 18750 条里一条都没有), 但代码里 PUSH_TYPE_NAMES 已经认它们,
@@ -324,7 +329,7 @@ function buildPushGroups(limit, offset, typeFilter, deviceFilter, personFilter, 
     else continue; // 声音/存储状态/上下线/红外切换/开关心跳... 全部丢弃
     const serial = String(body.devSerial || body.serial || body.deviceId || "?");
     let time = String(body.alarmTime || body.time || "");
-    const text = String(body.describe || body.content || body.text || body.channelName || "");
+    const text = String(body.describe || body.content || body.text || body.title || body.channelName || ""); // title: App轮询消息的标题(有人出现/宠物出现/有异声)
     // IntelligentTag 没有 alarmTime: 真实发生时间只存在于 payload.basic.dateTime(ISO 串)。
     // 必须**优先于 e.time**(webhook 收到时刻)取, 否则展示时间会比 events.json 里的事件晚几秒~几十秒
     // (2026-10-08 实测: payload 是 09:29:17, webhook 09:29:26 才收到), 排查时按时间找不到对应记录。
@@ -751,7 +756,7 @@ async function checkDeviceAlarms(serial) {
         catch (eD) { picFile = ""; }
       }
       const f = picFile ? { file: picFile, time: alarmTime } : await doCapture(serial, true);
-      await recordEvent({ ts: a.alarmTime || Date.now(), time: alarmTime, serial: serial, name: devName(serial), file: f.file, title: "移动侦测", provider: "", ai: "(点击AI分析)", person: false, abnormal: false, pushed: false });
+      await recordEvent({ ts: a.alarmTime || Date.now(), time: alarmTime, serial: serial, name: devName(serial), file: f.file, title: ALARM_TYPE_NAMES[a.alarmType] || "移动侦测", provider: "", ai: "(点击AI分析)", person: false, abnormal: false, pushed: false });
       results.push({ file: f.file, time: f.time, person: false, abnormal: false, provider: "", ai: "(点击AI分析)" });
     }
     state.seenAlarms = state.seenAlarms.slice(-200);
@@ -781,7 +786,7 @@ async function checkAllAlarms() {
 }
 
 // 萤石报警类型映射
-const ALARM_TYPE_NAMES = { 10002: "移动侦测", 15504: "人形检测", 15505: "区域入侵" };
+const ALARM_TYPE_NAMES = { 10002: "移动侦测", 15003: "宠物侦测", 15008: "异声侦测", 15010: "有人出现", 10120: "有人出现", 15504: "人形检测", 15505: "区域入侵", 15510: "人形检测", 15520: "人形检测" };
 // 查询今日"有人"(人形检测15504等智能人型报警)：下载报警自带截图，不实时抓图、不AI分析
 // 仅查指定 serial 一台设备（按 web 端当前选中设备）；已存在的 (serial+ts) 自动跳过不重复入库
 async function checkTodayPersonAlarms(serial) {

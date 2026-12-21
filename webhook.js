@@ -448,7 +448,7 @@ function replyText(fromUser, toUser, content) {
 // 控制台「消息推送」填回调地址: https://隧道域名/ezviz/push
 // config.json 可选配置: "ezvizPush": { "secret": "签名密钥", "strictVerify": true }
 const PUSH_LOG = path.join(ROOT, "data", "push_log.json");
-const ALARM_TYPE_NAMES = { 10002: "移动侦测", 15504: "人形检测", 15505: "区域入侵", SmartHumanDet: "人形检测", intelligentDetection: "智能侦测", SmartVehicleDet: "车辆检测", VehicleDet: "车辆检测", CarDet: "车辆检测" };
+const ALARM_TYPE_NAMES = { 10002: "移动侦测", 15504: "人形检测", 15505: "区域入侵", 15510: "人形检测", 15520: "人形检测", 15010: "有人出现", 10120: "有人出现", 15008: "异声侦测", 15003: "宠物侦测", SmartHumanDet: "人形检测", intelligentDetection: "智能侦测", SmartVehicleDet: "车辆检测", VehicleDet: "车辆检测", CarDet: "车辆检测" };
 
 function logPush(entry) {
   try {
@@ -1081,10 +1081,18 @@ async function handleEzvizPushInner(bodyRaw, headers) {
         ezvizVideo.grabAlarmVideo({
           serial: serial,
           startMs: evTs,
-          endMs: evTs
+          endMs: evTs,
+          snapshotPath: fname ? path.join(capturepaths.captureSubdir(ROOT, serial, evTs), fname) : "",
+          snapAtMs: evTs
         }, function (err, videoRel) {
           if (err) { console.log("[萤石视频] 抓取失败(" + serial + "): " + err.message); return; }
           if (!videoRel) return; // 冷却跳过
+          // 高清帧已覆盖主图 → 缩略图按新图重生成(列表缩略也更清)
+          if (fname) {
+            try { hdcapture.makeThumb(path.join(capturepaths.captureSubdir(ROOT, serial, evTs), fname),
+              path.join(ROOT, "captures", "thumb_" + crypto.createHash("md5").update(fname + "_w600").digest("hex").slice(0, 12) + ".jpg"), 600, 5);
+            } catch (eT) {}
+          }
           store.updateEvents(ROOT, function (arr) {
             var hit = arr.filter(function (e) { return e.source !== "kanjia" && e.serial === serial && Math.abs((e.ts || 0) - evTs) < 90e3; });
             if (!hit.length) return false;
@@ -3979,6 +3987,123 @@ setInterval(function () {
   } catch (e) {}
 }, 30 * 60e3);
 
+// ---------- App 消息轮询触发源(2026-12-20) ----------
+// 云服务(开放平台云信令)已关闭, /ezviz/push 不再有流量。
+// 改为轮询 App 消息接口(unifiedmsg/list, 与 App 消息中心同源, 经 lib/ys7.js alarms 适配):
+// 每轮查所有 watch 设备最近 15 分钟的消息, 按 msgId 去重, 转成与开放平台推送兼容的
+// JSON 直接送 handleEzvizPushInner(绕过云信令签名校验 —— 本机自产消息), 复用
+// 抓图/AI/推送/去重/push_log 全链路。配置: config.json appMessagePoll:{enabled,intervalSec,lookbackMin}
+const APP_POLL = Object.assign({ enabled: true, intervalSec: 45, lookbackMin: 15 }, (cfg.appMessagePoll || {}));
+const _appPollSeen = {};   // serial -> { msgId: 1 }
+let _appPollInit = false;  // 首轮只建基线不触发(防服务重启回灌历史)
+const APP_SESSION_TOOL = path.join(ROOT, "tools", "ys7app_session.js");
+let _appPollRefrehFailAt = 0;  // 提取刷新失败冷却
+async function appPollRound() {
+  if (!APP_POLL.enabled) return;
+  const devs = (cfg.devices || []).filter(function (d) { return d.watch && !d.hidden; });
+  for (const d of devs) {
+    try {
+      const since = Date.now() - APP_POLL.lookbackMin * 60e3;
+      const r = await client.alarms(d.serial, since, Date.now(), 20);
+      if (!r || String(r.code) !== "200" || !Array.isArray(r.data)) continue;
+      const seen = _appPollSeen[d.serial] || (_appPollSeen[d.serial] = {});
+      for (const a of r.data) {
+        const mid = a.msgId || (d.serial + "@" + a.alarmTime);
+        if (seen[mid]) continue;
+        seen[mid] = 1;
+        if (!_appPollInit) continue;             // 首轮建基线
+        if (a.alarmTime < Date.now() - 10 * 60e3) continue;  // 只处理 10 分钟内(防时钟漂移)
+        // —— 人形类(155xx)走 handleEzvizPushInner 全链路(AI+微信推送);
+        // —— 非人形(宠物/异声/画面变化)直接入库 events.json + push_log:
+        //    进实时看板与推送记录页, 但不推微信(防轰炸)。
+        if (String(a.alarmType).indexOf("155") !== 0) {
+          try {
+            const tName = ALARM_TYPE_NAMES[a.alarmType] || a.title || "App报警";
+            const ts = a.alarmTime || Date.now();
+            // push_log 必须记录(推送记录页的数据源), 与 handleEzvizPushInner 同格式
+            const tNow = Date.now();
+            const pollBody = JSON.stringify({
+              devSerial: d.serial,
+              alarmType: a.alarmType,
+              alarmTime: (function () { var d2 = new Date(ts); var p2 = function (n) { return ("0" + n).slice(-2); }; return d2.getFullYear() + "-" + p2(d2.getMonth() + 1) + "-" + p2(d2.getDate()) + "T" + p2(d2.getHours()) + ":" + p2(d2.getMinutes()) + ":" + p2(d2.getSeconds()); })(),
+              alarmPicUrl: a.alarmPicUrl || "",
+              alarmName: a.alarmName || "",
+              title: a.title || ""
+            });
+            logPush({ ts: tNow, time: new Date(tNow).toLocaleString("zh-CN", { hour12: false }), headers: { "x-app-poll": "1" }, body: pollBody });
+            const fname = capturename.captureFileName(d.serial, ts, deviceVillage(d.serial), true);
+            const dst = path.join(capturepaths.captureSubdir(ROOT, d.serial, ts), fname);
+            let gotPic = false;
+            if (a.alarmPicUrl) {
+              try { await client.downloadTo(a.alarmPicUrl, dst); gotPic = true; }
+              catch (eD) { console.log("[App轮询] 报警图下载失败: " + String(eD.message).slice(0, 60)); }
+            }
+            if (gotPic) savePushRecordImage(d.serial, tNow, dst);   // 推送记录页专用图(永久); tNow 与 logPush.ts 匹配(±5s)
+            await mutateEvents(function (arr) {
+              const dup = arr.filter(function (e0) { return e0.source !== "kanjia" && e0.serial === d.serial && Math.abs((e0.ts || 0) - ts) < 90e3; });
+              if (dup.length) {
+                var noPic = dup.filter(function (e0) { return !e0.file; });
+                if (gotPic && noPic.length) { noPic[noPic.length - 1].file = fname; return true; }
+                return false;   // 同活动已入库
+              }
+              arr.push({ ts: ts, time: new Date(ts).toLocaleString("zh-CN", { hour12: false }),
+                serial: d.serial, name: ((cfg.devices || []).find(function (x) { return x.serial === d.serial; }) || {}).name || d.serial,
+                file: gotPic ? fname : "", title: tName, provider: "萤石App",
+                ai: "(未分析)", person: false, abnormal: false, pushed: false, appMsg: 1 });
+              return true;
+            });
+            console.log("[App轮询] 非人形入库: " + tName + " " + d.serial);
+          } catch (eN) {
+            console.log("[App轮询] 非人形入库失败: " + String(eN.message).slice(0, 80));
+          }
+          continue;
+        }
+        const pushBody = JSON.stringify({
+          devSerial: d.serial,
+          alarmType: a.alarmType,
+          alarmTime: (function () { var d2 = new Date(a.alarmTime || Date.now()); var p2 = function (n) { return ("0" + n).slice(-2); }; return d2.getFullYear() + "-" + p2(d2.getMonth() + 1) + "-" + p2(d2.getDate()) + "T" + p2(d2.getHours()) + ":" + p2(d2.getMinutes()) + ":" + p2(d2.getSeconds()); })(),
+          alarmPicUrl: a.alarmPicUrl || "",
+          alarmName: a.alarmName || "",
+          channelNo: a.channel || 1,
+          title: a.title || ""
+        });
+        console.log("[App轮询] 新消息 " + d.serial + " type=" + a.alarmType + " " + (a.title || ""));
+        // 构造合法签名(ezvizPush.secret 已配置时) —— handleEzvizPushInner 内部会校验,
+        // 不带签名的消息会被当伪造丢弃(2026-12-20 11:52 人形消息被拦的根因)
+        const pollHeaders = { "x-app-poll": "1" };
+        const epSecret = (cfg.ezvizPush || {}).secret;
+        if (epSecret) {
+          const pt = String(Date.now());
+          pollHeaders["t"] = pt;
+          pollHeaders["x-ezviz-signature"] = crypto.createHmac("sha1", epSecret).update(pushBody + pt).digest("hex");
+        }
+        // 不 await: 设备队列被 AI 长任务占住时不能拖慢其它设备的轮询
+        // (队列本身已保证同设备时序)
+        enqueueForSerial(d.serial, function () {
+          return handleEzvizPushInner(pushBody, pollHeaders);
+        }).catch(function (eQ) { console.log("[App轮询] 处理失败: " + String(eQ.message).slice(0, 80)); });
+      }
+    } catch (e) {
+      console.log("[App轮询] " + d.serial + " 查询失败: " + String(e.message).slice(0, 80));
+      // 401/过期: 带冷却地跑一次提取脚本自愈(正常由抓图路径触发, 这里是双保险)
+      if (/401|过期|Unauthorized|session/i.test(String(e.message)) && Date.now() - _appPollRefrehFailAt > 5 * 60e3) {
+        _appPollRefrehFailAt = Date.now();
+        console.log("[App轮询] session 异常, 尝试提取刷新...");
+        require("child_process").execFile(process.execPath, [APP_SESSION_TOOL], { timeout: 120000 },
+          function (eR, so, se) { console.log("[App轮询] 提取刷新: " + (eR ? "失败 " + String(eR.message).slice(0, 60) : ((so || "").trim().split("\n")[0] || "完成"))); });
+      }
+    }
+  }
+  _appPollInit = true;
+  // seen 去重表防无限增长: 每设备只留最近 300 条 msgId(按插入序淘汰旧的)
+  for (const k in _appPollSeen) {
+    const keys = Object.keys(_appPollSeen[k]);
+    if (keys.length > 300) { for (const kk of keys.slice(0, keys.length - 300)) delete _appPollSeen[k][kk]; }
+  }
+}
+setInterval(appPollRound, APP_POLL.intervalSec * 1000);
+setTimeout(appPollRound, 20e3);
+
 // ---------- 磁盘空间监控: 记录/截图永久保留后, 磁盘满前提前微信提醒 ----------
 // 每小时检查一次 captures 所在盘的剩余空间; 低于阈值(默认: 剩余<5GB 或 <10%)时:
 //   1) 日志打印告警  2) 微信推送提醒(每天最多推1次, 避免刷屏)
@@ -4042,4 +4167,3 @@ process.on("SIGINT", function() {
   try { if (currentServer) currentServer.close(); } catch (e) {}
   setTimeout(function() { process.exit(0); }, 800);
 });
-

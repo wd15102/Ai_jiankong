@@ -106,7 +106,9 @@ function isDeviceHuman(alarm) {
 async function pushAlarm(ev) {
   if (!cfg.wxTest || !cfg.wxTest.enabled) return;
   try {
-    const title = DEVICE_NAME + "-" + (ev.person ? "有人来了" : "画面变动");
+    // 2026-12-09 修: 标题必须带报警类型(人形检测→"有人来了"), 与萤石「地点-事件」格式一致
+    const typeLabel = ev.person ? "有人来了" : (ev.title === "移动侦测" ? "画面变动" : String(ev.title || "报警"));
+    const title = DEVICE_NAME + "-" + typeLabel;
     const body = ev.person ? "检测到有人活动" : "画面有变化";
     // 只推东哥
     const selfOpenid = cfg.push && cfg.push.selfOpenid;
@@ -118,7 +120,7 @@ async function pushAlarm(ev) {
     if (ev.file && pubBase) detailUrl = tokUrl(pubBase + "/detail?file=" + encodeURIComponent(ev.file));
     else if (ev.ezvizPic) detailUrl = ev.ezvizPic;
     const result = await push.pushTestTemplate(
-      "东哥",                          // first
+      title,                          // first: 鸡笼-有人来了(带报警类型)
       new Date(ev.ts).toLocaleString("zh-CN", { hour12: false }), // timeStr
       DEVICE_NAME,                     // deviceStr
       (ev.person ? "有人活动" : "画面变动") + (detailUrl ? "\n点击查看现场照片 👉" : ""), // remark

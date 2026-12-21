@@ -1465,7 +1465,13 @@ async function capture(force){
     img.onload = function(){ img.style.display = "block"; hideOverlay(); $("liveStatus").textContent = (d.cached ? "缓存画面 · " : "抓图成功 · ") + d.time; };
     img.onerror = function(){ hideOverlay(); $("liveStatus").textContent = "图片加载失败"; };
     img.src = d.url + "?t=" + Date.now();
-  } catch(e){ hideOverlay(); $("liveStatus").textContent = "抓图失败: " + e.message; }
+  } catch(e){
+    hideOverlay();
+    var msg = String(e && e.message || e);
+    // 萤石 App session 过期/模拟器没开: 给出可操作提示, 别只甩一句"session 不可用"
+    if (msg.indexOf("App session 不可用") >= 0) msg = "萤石 App 登录态已过期（模拟器可能没开）→ 双击 Ai_jiankong 目录下 tools 里的 ys7app_renew_daily.bat 续期后用 F5 刷新";
+    $("liveStatus").textContent = "抓图失败: " + msg;
+  }
   finally { btn.disabled = false; }
 }
 
