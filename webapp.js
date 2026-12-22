@@ -46,6 +46,7 @@ const PROTECTED_PATHS = [
   "/api/capture", "/api/analyze", "/api/alarms/check", "/api/alarms/check-today",
   "/api/events/delete", "/api/events/delete-all",
   "/api/push-single",
+  "/api/session/renew",   // 2026-12-22: 触发登录态续期(会拉起模拟器), 公网暴露时必须鉴权
 ];
 function isLoopback(req) {
   const a = req.socket && req.socket.remoteAddress;
@@ -936,6 +937,74 @@ function makeHandler() {
       sendJson(res, 200, { devices: devs });
       return;
     }
+// ---- 萤石 App 登录态(2026-12-22): 只读查询 + 点击续期 ----
+const APP_SESSION_FILE = path.join(ROOT, "data", "app_session.json");
+const RENEW_TOOL = path.join(ROOT, "tools", "ys7app_renew.js");
+function readAppSessionFile() {
+  try { return JSON.parse(fs.readFileSync(APP_SESSION_FILE, "utf8")); } catch (e) { return null; }
+}
+function sessionStatus() {
+  const j = readAppSessionFile();
+  if (!j || !j.exp) return { ok: false, leftSec: null, exp: null, source: "", updatedAt: null };
+  return { ok: j.exp > Date.now(), leftSec: Math.round((j.exp - Date.now()) / 1000), exp: j.exp, source: j.source || "", updatedAt: j.updatedAt || null };
+}
+let _renewProc = null; // 续期进行中(全局去重, 连点只跑一次)
+function startRenew() {
+  if (_renewProc) return _renewProc;
+  _renewProc = new Promise(function (resolve) {
+    console.log("[续期] 看板点击续期, 执行 tools/ys7app_renew.js --force");
+    const child = require("child_process").spawn(process.execPath, [RENEW_TOOL, "--force"], { cwd: ROOT, windowsHide: true });
+    let out = "";
+    // 与计划任务同一份日志, 事后排查只看一个文件
+    const logPath = path.join(ROOT, "data", "logs", "ys7app_renew.log");
+    let logStream = null;
+    try { fs.mkdirSync(path.dirname(logPath), { recursive: true }); logStream = fs.createWriteStream(logPath, { flags: "a" }); } catch (e) {}
+    const closeLog = function () { try { if (logStream) logStream.end(); } catch (e) {} };
+    const onData = function (b) { out += String(b); try { if (logStream) logStream.write(String(b)); } catch (e) {} };
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+    const timer = setTimeout(function () { try { child.kill(); } catch (e) {} }, 8 * 60e3); // 续期含模拟器自启, 最多 8 分钟
+    child.on("close", function (code) {
+      clearTimeout(timer);
+      closeLog();
+      console.log("[续期] 结束 code=" + code + "\n" + out.split(/\r?\n/).filter(Boolean).slice(-6).join("\n"));
+      resolve({ code: code, out: out });
+    });
+    child.on("error", function (e) { clearTimeout(timer); closeLog(); resolve({ code: -1, out: "启动失败: " + e.message }); });
+  }).then(function (r) { _renewProc = null; return r; });
+  return _renewProc;
+}
+
+async function doRenewSession(minMinutes) {
+  const before = sessionStatus();
+  // 剩余还充足就不折腾(手动点击想强制续期时前端传 min=0)
+  if (before.leftSec != null && before.leftSec > (minMinutes == null ? 120 : minMinutes) * 60) {
+    return Object.assign({ renewed: false, message: "登录态剩余 " + Math.round(before.leftSec / 60) + " 分钟，暂无需续期" }, sessionStatus());
+  }
+  const r = await startRenew();
+  const after = sessionStatus();
+  const tail = String(r.out || "").split(/\r?\n/).filter(Boolean).slice(-3).join(" / ");
+  const renewed = after.leftSec != null && (before.leftSec == null || after.exp !== before.exp || after.leftSec > before.leftSec + 60);
+  return Object.assign({
+    renewed: renewed,
+    code: r.code,
+    message: renewed ? ("剩余 " + Math.round(after.leftSec / 60) + " 分钟")
+           : (r.code === 0 ? "已检查，无需续期" : ("续期失败：" + (tail || ("退出码 " + r.code)))),
+    log: String(r.out || "").split(/\r?\n/).filter(Boolean).slice(-6)
+  }, sessionStatus());
+}
+
+    if (req.method === "GET" && p === "/api/session") { sendJson(res, 200, sessionStatus()); return; }
+    if (req.method === "POST" && p === "/api/session/renew") {
+      (async function() {
+        try {
+          const mn = u.searchParams.get("min");
+          sendJson(res, 200, await doRenewSession(mn == null ? 120 : parseInt(mn, 10)));
+        } catch (e) { sendJson(res, 500, { error: e.message }); }
+      })();
+      return;
+    }
+
     if (req.method === "GET" && p === "/api/stats") {
       const now = new Date();
       const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -1174,7 +1243,7 @@ function makeHandler() {
     }
     if (req.method === "GET" && p === "/api/capture") {
       (async function() {
-        try { sendJson(res, 200, await doCapture(u.searchParams.get("serial"), u.searchParams.get("force") === "1")); }
+        try { sendJson(res, 200, Object.assign(await doCapture(u.searchParams.get("serial"), u.searchParams.get("force") === "1"), { session: sessionStatus() })); }
         catch(e) { sendJson(res, 500, { error: e.message }); }
       })();
       return;
