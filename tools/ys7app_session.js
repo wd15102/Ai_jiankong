@@ -6,13 +6,78 @@ const { execSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
-const ADB = process.env.ADB || "adb";
-const SERIAL = process.env.ADB_SERIAL || "127.0.0.1:7555";
+// 2026-12-22: adb 端口不能再写死 7555。MuMu 12 每次新建实例会分配随机 adb 端口
+// (旧实例: 7555; 新实例: 从 16384 起随机, 如 16416), 写死会导致"模拟器明明开着却提取失败"。
+// 现在自动探测: MuMuManager 读实例 adb_port → 扫主机 adb 服务端口 → 7555 兜底。
+const ADB = findAdb();
 const OUT = path.join(__dirname, "..", "data", "app_session.json");
 const TMP = path.join(__dirname, "..", "data", "_mmkv_tmp");
+const MUMU_MANAGER = process.env.MUMU_MANAGER || "C:\\Program Files\\Netease\\MuMu\\nx_main\\MuMuManager.exe";
 
-// adb server 重启后会丢设备注册 —— 每次先 connect(失败不致命, 后续命令再报)
-try { execSync(ADB + " connect " + SERIAL, { encoding: "utf8", timeout: 15000, stdio: "pipe" }); } catch (e) {}
+function findAdb() {
+  const cands = [
+    "C:\\Program Files\\Netease\\MuMu\\nx_main\\adb.exe",
+    "C:\\Program Files\\Netease\\MuMu\\nx_device\\12.0\\shell\\adb.exe",
+    "C:\\Program Files\\Netease\\MuMu\\nx_device\\15.0\\shell\\adb.exe"
+  ];
+  for (const c of cands) { try { if (fs.existsSync(c)) return c; } catch (e) {} }
+  return "adb";
+}
+
+function q(s) { return '"' + s + '"'; }
+
+function sh(cmd, timeoutMs) {
+  try { return execSync(cmd, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: timeoutMs || 15000, stdio: "pipe" }); }
+  catch (e) { return String((e && e.stdout) || ""); }
+}
+
+// MuMuManager info -v all → 取已启动实例的 adb_port(多实例时优先有 App 的那个)
+function adbPortsFromManager() {
+  const out = sh(q(MUMU_MANAGER) + " info -v all", 20000);
+  if (!out || out.indexOf("adb_port") < 0) return [];
+  const ports = [];
+  try {
+    const j = JSON.parse(out);
+    for (const k of Object.keys(j)) {
+      const v = j[k] || {};
+      if (v.adb_port && (v.is_android_started || v.is_process_started)) ports.push(v.adb_port);
+    }
+  } catch (e) {}
+  return ports;
+}
+
+// 主机侧 adb 服务端口: adb server 连过的模拟器端口都登记在这
+function adbPortsFromServer() {
+  const ports = [];
+  try {
+    const out = execSync("netstat -an", { encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 20000, stdio: "pipe" });
+    const re = /127\.0\.0\.1:(\d{4,5})\s+.*LISTENING/g;
+    let m;
+    while ((m = re.exec(out))) {
+      const port = parseInt(m[1], 10);
+      if (port >= 16384 && port <= 16500) ports.push(port);
+    }
+  } catch (e) {}
+  return Array.from(new Set(ports));
+}
+
+// 依次尝试候选端口, 返回第一个能 connect 且能读到萤石的
+function pickSerial() {
+  if (process.env.ADB_SERIAL) { try { sh(q(ADB) + " connect " + process.env.ADB_SERIAL); } catch (e) {} return process.env.ADB_SERIAL; }
+  const cands = [];
+  for (const p of adbPortsFromManager()) cands.push("127.0.0.1:" + p);
+  for (const p of adbPortsFromServer()) cands.push("127.0.0.1:" + p);
+  cands.push("127.0.0.1:7555");
+  for (const s of Array.from(new Set(cands))) {
+    const r = sh(q(ADB) + " connect " + s, 10000);
+    if (r.indexOf("connected") < 0 && r.indexOf("already connected") < 0) continue;
+    const id = sh(q(ADB) + " -s " + s + " shell id", 10000);
+    if (id.indexOf("uid=") >= 0) return s;
+  }
+  return "127.0.0.1:7555";
+}
+
+const SERIAL = pickSerial();
 
 function run(cmd, timeoutMs) {
   return execSync(cmd, { encoding: "utf8", maxBuffer: 30 * 1024 * 1024, timeout: timeoutMs || 30000 });
@@ -43,9 +108,9 @@ function fromMMKV() {
     try {
       // mm1_<pid>: webhook/monitor/webapp 三进程可能同时提取, 固定名会互踩(竞态)
       const MM1 = "/data/local/tmp/mm1_" + process.pid;
-      run(ADB + " -s " + SERIAL + " shell \"su -c 'cp /data/data/com.videogo/files/mmkv/" + f + " " + MM1 + "; chmod 644 " + MM1 + "'\"", 15000);
-      run(ADB + " -s " + SERIAL + " pull " + MM1 + " \"" + path.join(TMP, f) + "\"", 15000);
-      try { run(ADB + " -s " + SERIAL + " shell \"su -c 'rm -f " + MM1 + "'\"", 10000); } catch (e1) {}
+      run(q(ADB) + " -s " + SERIAL + " shell \"su -c 'cp /data/data/com.videogo/files/mmkv/" + f + " " + MM1 + "; chmod 644 " + MM1 + "'\"", 15000);
+      run(q(ADB) + " -s " + SERIAL + " pull " + MM1 + " \"" + path.join(TMP, f) + "\"", 15000);
+      try { run(q(ADB) + " -s " + SERIAL + " shell \"su -c 'rm -f " + MM1 + "'\"", 10000); } catch (e1) {}
     } catch (e) { continue; }
   }
   let best = null;
@@ -62,7 +127,7 @@ function fromMMKV() {
 // logcat 兜底: App 启动加载 RN 页面时会打 initialProps
 function fromLogcat() {
   try {
-    const raw = run(ADB + " -s " + SERIAL + " logcat -d -t 5000", 30000);
+    const raw = run(q(ADB) + " -s " + SERIAL + " logcat -d -t 5000", 30000);
     return pickSessionJWT(raw);
   } catch (e) { return null; }
 }
