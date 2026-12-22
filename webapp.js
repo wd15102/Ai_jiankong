@@ -221,6 +221,37 @@ function findCapturePic(idx, serial, refMs) {
   }
   return best ? best.pre + best.file : "";
 }
+// ---------- 看板"有图才展示"过滤(2026-12-22 东哥要求) ----------
+// 背景: 老记录的 events.json 还在, 但图片早被清理脚本删了(tools/cleanup_noperson.js 只留近 15 天,
+// 15 天前只保留人形图), 于是推送记录页/有人记录页/实时看板会出现整屏"无图"卡片。
+// 这里按**磁盘实际情况**判断, 图不在了就不返回给前端 —— 不动 events.json 数据, 不删历史。
+// 为什么按 pic URL 判断而不是按记录里的 file 字段: 前端渲染的就是 pic 这个 URL,
+// 它可能指向 captures/push/(永久副本)、captures/motion/(暂存)、captures/mijia/ 或新结构 <序列号>/<日期>/。
+const _picExist = new Map(); // picUrl -> { ok, at }
+function picExists(pic) {
+  const key = String(pic || "");
+  if (!key) return false;
+  const now = Date.now();
+  const hit = _picExist.get(key);
+  if (hit && now - hit.at < 300e3) return hit.ok;
+  let ok = false;
+  let rel = key;
+  try {
+    if (rel.indexOf("/captures/") === 0) {
+      rel = decodeURIComponent(rel.slice("/captures/".length));
+      if (rel.indexOf("push/") === 0) ok = fs.existsSync(path.join(ROOT, "captures", "push", rel.slice(5)));
+      else if (rel.indexOf("motion/") === 0) ok = fs.existsSync(path.join(ROOT, "captures", "motion", rel.slice(7)));
+      else if (rel.indexOf("mijia/") === 0) ok = fs.existsSync(path.join(ROOT, "captures", "mijia", rel.slice(6)));
+      else if (rel.indexOf("mijia_hd/") === 0) ok = fs.existsSync(path.join(ROOT, "captures", "mijia_hd", rel.slice(9)));
+      else ok = fs.existsSync(capturepaths.resolveEventImage(ROOT, rel));
+    } else {
+      ok = true; // 外链(萤石云地址等)无法本地判断, 一律视为有图, 免得误杀
+    }
+  } catch (e) { ok = false; }
+  if (_picExist.size > 20000) _picExist.clear(); // 兜底防内存无限涨
+  _picExist.set(key, { ok: ok, at: now });
+  return ok;
+}
 // 推送记录页的时间筛选键(与原前端逻辑一致: 按本地日历日, 兼容 "2026-10-06T10:51" 和 "2026/10/6" 两种格式)
 function pushDayKey(s) {
   const m = String(s || "").match(/(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})/);
@@ -492,8 +523,14 @@ function buildPushGroups(limit, offset, typeFilter, deviceFilter, personFilter, 
   // 而看这个页面的典型场景是"刚才那会儿到底上报了什么", 要的是一条时间线。
   // 各类型仍各自成组渲染(页面按组标题分段), 同一页内组内保持时间倒序。
   // 只保留有关联抓图(pic)的条目: 无截图的移动侦测推送是纯噪音, 不在看板展示
+  // 2026-12-22: 再加一道"磁盘上真有这张图"的检查 —— 老记录的文件可能已被清理脚本删掉,
+  // 只按 pic 字段存在就展示的话, 页面会出现整屏"无图"卡片。剔除后重算组内条数, 保证组头数字与实际一致。
+  for (const gx of full) {
+    gx.items = gx.items.filter(function (it) { return it.pic && picExists(it.pic); });
+    gx.count = gx.items.length;
+  }
   let flat = [];
-  for (const g of full) for (const it of g.items) if (it.pic) flat.push({ type: g.type, name: g.name, count: g.count, rawCount: g.rawCount, tsMs: it.tsMs, it: it });
+  for (const g of full) for (const it of g.items) if (it.pic) flat.push({ type: g.type, name: g.name, count: g.count, rawCount: g.rawCount, tsMs: it.tsMs, it: it }); // g.items 已在上一步按"图真在磁盘上"过滤过
   // 排序键必须用 tsMs(毫秒), **不能用 it.time 字符串** ——
   // 时间的月/日不补零("2026/9/30" vs "2026/10/8"), 字典序比较会把 9/30 排到 10/8 后面,
   // 表现为"第 1 页显示 9 月 30 日"而不是最新(2026-10-08 实测)。
@@ -540,14 +577,23 @@ function finishPushGroups(flat, typeFilter, deviceFilter, personFilter, dayFilte
   offset = Math.max(0, parseInt(offset, 10) || 0);
   limit = Math.max(1, Math.min(1000, parseInt(limit, 10) || 300));
   const page = flat.slice(offset, offset + limit);
+  // 各组"当前筛选下的条数"(2026-12-22 东哥要求: 组头显示"今日 8 条 · 历史 180 条"):
+  // 统计范围是**筛选后、分页前**的 flat —— 换页时组头数字不变, 不会出现"翻页数字乱跳"。
+  // 历史全量沿用 x.count(该类型归并后的总条数), 两者在建议里分别对应 N 和 M。
+  const filteredByType = {};
+  for (const x of flat) filteredByType[x.type] = (filteredByType[x.type] || 0) + 1;
   // 按本页首次出现顺序重新聚合 —— flat 已是时间倒序, 所以各组的先后 = 该组最新条目的时间先后,
   // 与全局时间线一致(不再按固定白名单顺序, 否则会出现"时间倒序但组块乱序"的错觉)
   const out = [], byType = {};
   for (const x of page) {
     // rawCount 一并带出: 页头可显示"已合并 N 条原始报文", 排查时能看到归并掉了多少
-    if (!byType[x.type]) { byType[x.type] = { type: x.type, name: x.name, count: x.count, rawCount: x.rawCount, items: [] }; out.push(byType[x.type]); }
+    if (!byType[x.type]) { byType[x.type] = { type: x.type, name: x.name, count: x.count, rawCount: x.rawCount, filteredCount: filteredByType[x.type] || 0, items: [] }; out.push(byType[x.type]); }
     byType[x.type].items.push(x.it);
   }
+  // 人形检测固定排最前(2026-12-22 东哥要求): 其余分组仍按"该组最新条目时间先后", 不打乱原有观感。
+  // 只把 human 提到队首, 不用固定白名单全排 —— 否则宠物/移动侦测的相对次序也会被改掉。
+  const humanIdx = out.findIndex(function (g) { return g.type === "human"; });
+  if (humanIdx > 0) out.unshift(out.splice(humanIdx, 1)[0]);
   return { groups: out, total: total, grand: grand, loaded: page.length };
 }
 
@@ -567,17 +613,20 @@ function buildPushGroupsFromEvents(limit, offset, typeFilter, deviceFilter, pers
   var dateOnly = (dayFilter && String(dayFilter).indexOf("date:") === 0) ? pushDayKey(String(dayFilter).slice(5)) : "";
   var flat = [];
   var events = loadEvents();
+  var typeAll = {};   // 该类型历史全量(只算磁盘上真有图的), 供组头"历史 N 条"用
   for (var i = 0; i < events.length; i++) {
     var e = events[i];
     var type = EVENT_TYPE[e.title || ""];
     if (!type) continue;                       // 定时存档/定时巡查/实时抓图/Web实时分析 等非推送来源不进推送记录页
     if (e.source === "kanjia") continue;       // 看板主动抓图
-    var tsMs = Number(e.ts) || 0;
-    if (dateOnly && pushDayKey(e.time) !== dateOnly) continue;
     if (!e.file) continue;                        // 与 push_log 数据源一致: 无截图的条目不进推送记录页(纯噪音)
+    if (!picExists("/captures/" + encodeURIComponent(e.file))) continue; // 图已被清理(磁盘上没有) → 不展示"无图"卡片(2026-12-22)
+    typeAll[type] = (typeAll[type] || 0) + 1;
+    var tsMs = Number(e.ts) || 0;
+    if (dateOnly && pushDayKey(e.time) !== dateOnly) continue;   // 计数在日期筛选之前做, 所以是全量而非当天
     var hasAi = !!(e.ai && e.ai !== "(点击AI分析)" && e.ai !== "(等待分析...)");
     flat.push({
-      type: type, name: VISIBLE[type], count: 1, rawCount: 1, tsMs: tsMs,
+      type: type, name: VISIBLE[type], count: 0, rawCount: 1, tsMs: tsMs,
       it: {
         time: String(e.time || ""), serial: e.serial || "", devName: e.name || e.serial || "",
         text: "", tsMs: tsMs, rawType: String(e.title || ""), merged: 1,
@@ -589,6 +638,8 @@ function buildPushGroupsFromEvents(limit, offset, typeFilter, deviceFilter, pers
       }
     });
   }
+  // 每条带上该类型的历史全量(原来写死 count:1 → 组头"历史 1 条"明显是错的)
+  for (var k2 = 0; k2 < flat.length; k2++) flat[k2].count = typeAll[flat[k2].type] || flat.length;
   flat.sort(function (a, b) { return (b.tsMs || 0) - (a.tsMs || 0); });
   return finishPushGroups(flat, typeFilter, deviceFilter, personFilter, dayFilter, limit, offset);
 }
@@ -949,6 +1000,7 @@ function makeHandler() {
       let events = loadEvents().filter(function(e){
         if (e.source === "kanjia") return false; // 排除看家主动抓图
         if (e.person !== true) return false;
+        if (!e.file || !picExists("/captures/" + encodeURIComponent(e.file))) return false; // 图已被清理的记录不展示(2026-12-22)
         if (village !== "all" && deviceVillage(e.serial) !== village) return false; // 按村筛选
         const t = e.ts || 0;
         if (t < tsStart || t >= tsEnd) return false; // 时间范围筛选
@@ -1017,11 +1069,63 @@ function makeHandler() {
       })();
       return;
     }
+    // 有记录的日期清单(2026-12-22): 给看板自绘日期选择器画"有记录"绿点用
+    // kind=push(萤石推送记录) / person(有人记录) / mijia(米家) / philips(秀萍鸡笼)
+    // 只回日期键(YYYY-MM-DD), 不含条数 —— 前端只需要"这天有没有记录"
+    if (req.method === "GET" && p === "/api/record-dates") {
+      const kind = String(u.searchParams.get("kind") || "push");
+      const set = {};
+      const addTime = function (s) { const k = pushDayKey(s); if (k) set[k] = 1; };
+      try {
+        // 口径与各页面保持一致(2026-12-22): 只有"图还在磁盘上"的记录才进看板, 所以绿点也按这个口径点,
+        // 不能出现"有绿点但点进去一条都没有"的尴尬。
+        const evHasPic = function (e) { return !!(e && e.file && picExists("/captures/" + encodeURIComponent(e.file))); };
+        if (kind === "push") {
+          // 两条口径都算(与页面一致):
+          // (a) events 回退源: 按日期回查时 push_log 不覆盖该日, 页面用 buildPushGroupsFromEvents → 这几类有图事件;
+          // (b) push_log 源: 该条在 ±90s 内有同设备且图还在的 events(页面的配图就是按这个关联的), 或有永久副本 picFile。
+          const EV_TITLES = { "人形检测": 1, "本地检测(疑似有人)": 1, "告警": 1, "本地检测(疑似车辆)": 1, "智能侦测": 1 };
+          const bySerial = {};
+          for (const e of loadEvents()) {
+            if (e.source === "kanjia" || !evHasPic(e)) continue;
+            if (EV_TITLES[e.title || ""]) addTime(e.time);
+            if (e.serial) (bySerial[e.serial] = bySerial[e.serial] || []).push(Number(e.ts) || 0);
+          }
+          for (const pe of loadPushLog()) {
+            let body = pe.body || pe;
+            try { if (typeof body === "string") body = JSON.parse(body); } catch (err) {}
+            if (!body || typeof body !== "object") continue;
+            if (pe.picFile && picExists("/captures/push/" + encodeURIComponent(pe.picFile))) { addTime(body.alarmTime || body.time || pe.time || ""); continue; }
+            const serial = String(body.devSerial || body.serial || body.deviceId || "");
+            const rawT = body.alarmTime || body.time || pe.time || "";
+            const tms = Number(rawT) > 0 ? (Number(rawT) < 1e12 ? Number(rawT) * 1000 : Number(rawT)) : new Date(String(rawT)).getTime();
+            if (!isNaN(tms) && (bySerial[serial] || []).some(function (t) { return Math.abs(t - tms) <= 90e3; })) addTime(rawT);
+          }
+        } else if (kind === "person") {
+          for (const e of loadEvents()) { if (e.person === true && e.source !== "kanjia" && evHasPic(e)) addTime(e.time); }
+        } else if (kind === "mijia") {
+          let arr = [];
+          try { arr = JSON.parse(fs.readFileSync(path.join(ROOT, "data", "mijia_events.json"), "utf8")) || []; } catch (eM) {}
+          for (const e of arr) {
+            const mf = e.hdFile || e.imgFile;
+            if (!mf || !picExists("/captures/mijia/" + encodeURIComponent(mf))) continue;
+            if (e.time) addTime(e.time);
+            else if (e.createTime) { const d = new Date(e.createTime); addTime(d.getFullYear() + "/" + (d.getMonth() + 1) + "/" + d.getDate()); }
+          }
+        } else if (kind === "philips") {
+          for (const e of loadEvents()) { if (e.source === "philips" && evHasPic(e)) addTime(e.time); }
+        }
+      } catch (eD) { console.log("[有记录日期] " + kind + " 统计失败: " + eD.message); }
+      sendJson(res, 200, { kind: kind, dates: Object.keys(set).sort() });
+      return;
+    }
     if (req.method === "GET" && p === "/api/events") {
       const person = u.searchParams.get("person") || "all";
       // events.json 物理顺序不可靠(webhook 追加写入, 米家同步时又整体排过序),
       // 这里统一按事件时间降序输出, 保证实时看板最新报警在最前
       let arr = loadEvents().slice().sort(function (a, b) { return eventTimeKey(b.time) - eventTimeKey(a.time); });
+      // 只看磁盘上真有图的记录(2026-12-22 东哥要求): 图被清理掉的老记录不再以"无图"卡片出现
+      arr = arr.filter(function(e){ return e.file && picExists("/captures/" + encodeURIComponent(e.file)); });
       if (person === "yes") arr = arr.filter(function(e){ return e.person === true; });
       if (person === "no") arr = arr.filter(function(e){ return e.person === false; });
       const limit = parseInt(u.searchParams.get("limit") || "100", 10);
@@ -1036,6 +1140,8 @@ function makeHandler() {
       try { arr = JSON.parse(fs.readFileSync(path.join(ROOT, "data", "mijia_events.json"), "utf8")) || []; } catch (e) {}
       // 文件本身已按 createTime 倒序(新→旧)存储, 直接取前 N 条 = 最新记录
       arr = arr.slice();
+      // 图已不存在的记录不展示(2026-12-22 东哥要求: 看板上不要"无图"卡片)
+      arr = arr.filter(function(e){ return (e.hdFile || e.imgFile) && picExists("/captures/mijia/" + encodeURIComponent((e.hdFile || e.imgFile))); });
       const limit = parseInt(u.searchParams.get("limit") || "200", 10);
       arr = arr.slice(0, Math.max(1, Math.min(1000, limit)));
       sendJson(res, 200, {
@@ -1052,6 +1158,8 @@ function makeHandler() {
       try { arr = JSON.parse(fs.readFileSync(path.join(ROOT, "data", "events.json"), "utf8")) || []; } catch (e) {}
       arr = arr.filter(function(e) { return e.source === "philips"; });
       arr = arr.slice();
+      // 图已不存在的记录不展示(同上)
+      arr = arr.filter(function(e){ return e.file && picExists("/captures/" + encodeURIComponent(e.file)); });
       const limit = parseInt(u.searchParams.get("limit") || "200", 10);
       arr = arr.slice(0, Math.max(1, Math.min(1000, limit)));
       sendJson(res, 200, {

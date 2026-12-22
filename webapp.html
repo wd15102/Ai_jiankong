@@ -27,6 +27,28 @@ h1 span{color:var(--accent);font-size:13px;margin-left:8px;font-weight:400}
 .date-input{background:var(--btn);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:13px;cursor:pointer;color-scheme:dark;font-family:inherit}
 .date-input:hover{border-color:var(--accent)}
 .date-input:focus{outline:none;border-color:var(--accent)}
+/* 自绘日期选择器(带"有记录"绿点): 原生 date 弹层无法注入标记, 故输入框 readonly + 自绘弹层(2026-12-22) */
+.date-input[readonly]{cursor:pointer}
+.date-input::-webkit-calendar-picker-indicator{display:none}
+.dp-pop{position:absolute;z-index:9000;width:252px;background:#1b1f26;border:1px solid #2c323c;border-radius:10px;padding:10px;color:#e8eaed;font-size:13px;box-shadow:0 12px 32px rgba(0,0,0,.6);user-select:none;display:none}
+.dp-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.dp-title{font-weight:600;font-size:13px}
+.dp-nav{background:transparent;border:1px solid #2c323c;color:#cfd4da;border-radius:6px;width:26px;height:26px;cursor:pointer;line-height:1;font-size:13px}
+.dp-nav:hover{border-color:#4a83d6;color:#8ab4f8}
+.dp-week,.dp-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px}
+.dp-week span{text-align:center;color:#7d8590;font-size:11px;padding:2px 0}
+.dp-cell{position:relative;height:30px;display:flex;align-items:center;justify-content:center;border-radius:6px;cursor:pointer;color:#cfd4da}
+.dp-cell.dim{color:#4b5158}
+.dp-cell:hover{background:#262c36}
+.dp-cell.today{border:1px solid #3a6a9c;color:#8ab4f8}
+.dp-cell.sel{background:#2f6fd0;color:#fff}
+.dp-cell .dot{position:absolute;left:50%;bottom:2px;width:5px;height:5px;border-radius:50%;background:#3ddc84;box-shadow:0 0 4px rgba(61,220,132,.85);transform:translateX(-50%)}
+.dp-cell.sel .dot{background:#eafff2}
+.dp-foot{display:flex;align-items:center;justify-content:space-between;margin-top:8px;padding-top:8px;border-top:1px solid #262c36}
+.dp-btn{background:transparent;border:0;color:#8ab4f8;cursor:pointer;font-size:12px;padding:4px 6px;font-family:inherit}
+.dp-btn:hover{text-decoration:underline}
+.dp-legend{font-size:11px;color:#7d8590;display:flex;align-items:center;gap:4px}
+.dp-legend i{width:5px;height:5px;border-radius:50%;background:#3ddc84;display:inline-block}
 .new-alert{position:fixed;top:16px;right:16px;background:var(--person);color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;z-index:100;display:none;cursor:pointer;box-shadow:0 4px 16px rgba(255,107,107,.4);animation:slideIn .3s ease}
 .new-alert.show{display:block}
 @keyframes slideIn{from{transform:translateX(60px);opacity:0}to{transform:none;opacity:1}}
@@ -951,6 +973,19 @@ async function loadPushLog(page){
   } catch(e){ box.innerHTML = '<div class="empty">加载失败: ' + esc(e.message) + '</div>'; }
   finally { PUSH_PAGE.loading = false; }
 }
+// 组头条数文案(2026-12-22 东哥要求): "今日 8 条 · 历史 180 条"
+//   N = 当前筛选(类型/设备/有人/日期)下的条数 —— 后端 filteredCount, 翻页不变;
+//   M = 该类型历史全量 —— 后端 count(归并后的条数)。两者相等时只显示"N 条", 不啰嗦。
+function pushGroupCountText(g, items){
+  var n = (g.filteredCount == null) ? (items ? items.length : 0) : g.filteredCount;
+  var m = g.count || 0;
+  var day = PUSH_FILTER.day || "all";
+  var lead = day === "today" ? "今日" : day === "yesterday" ? "昨日" : day === "before" ? "更早"
+           : (day.indexOf("date:") === 0 ? day.replace(/^date:\d{4}-/, "") : "");
+  var txt = (lead ? lead + " " : "") + n + " 条";
+  if (m && m !== n) txt += " · 历史 " + m + " 条";
+  return txt;
+}
 function renderPushGroups(){
   var box = $("pushGroups"), stats = $("pushStats"), info = $("pushFilterInfo");
   var anyFilter = PUSH_FILTER.person !== "all" || PUSH_FILTER.day !== "all"
@@ -1053,7 +1088,7 @@ function renderPushGroups(){
       '<div class="push-group-head" onclick="this.parentNode.classList.toggle(\'collapsed\')">' +
         '<span class="toggle">▼</span>' +
         '<span class="name">' + esc(g.name) + '<span class="code">' + esc(g.type) + '</span></span>' +
-        '<span class="count">' + items.length + (items.length !== g.count ? ' / ' + g.count : '') + ' 条</span>' +
+        '<span class="count">' + pushGroupCountText(g, items) + '</span>' +
       '</div>' +
       '<div class="push-rows">';
     for (var j = 0; j < items.length; j++){
@@ -1149,6 +1184,11 @@ $("pushDatePick").addEventListener("change", function(){
     PUSH_FILTER.day = "date:" + this.value; // date:YYYY-MM-DD
     // 取消快捷按钮高亮(现在是自定义日期模式)
     Array.prototype.forEach.call(document.querySelectorAll("#pushFilters [data-df]"), function(x){ x.classList.remove("on"); });
+    loadPushLog(1);
+  } else {
+    // 点自绘日历的「清除」: 回到"全部"。原来只有 if(this.value) 分支, 清空后条件还停在旧日期, 清不掉
+    PUSH_FILTER.day = "all";
+    Array.prototype.forEach.call(document.querySelectorAll("#pushFilters [data-df]"), function(x){ x.classList.toggle("on", x.getAttribute("data-df") === "all"); });
     loadPushLog(1);
   }
 });
@@ -1352,6 +1392,11 @@ $("personDatePick").addEventListener("change", function(){
     PERSON_FILTER.day = "date:" + this.value; // date:YYYY-MM-DD
     // 取消快捷按钮高亮(现在是自定义日期模式)
     Array.prototype.forEach.call(document.querySelectorAll("#personFilters [data-pf]"), function(x){ x.classList.remove("on"); });
+    loadPersonRecords();
+  } else {
+    // 「清除」: 回到全部日期(理由同推送记录页)
+    PERSON_FILTER.day = "all";
+    Array.prototype.forEach.call(document.querySelectorAll("#personFilters [data-pf]"), function(x){ x.classList.toggle("on", x.getAttribute("data-pf") === "all"); });
     loadPersonRecords();
   }
 });
@@ -1758,6 +1803,129 @@ $("btnRefreshPhilips").addEventListener("click", function(){ loadPhilips(); });
     Array.prototype.forEach.call(document.querySelectorAll("#philipsFilters [data-pdf]"), function(x){ x.classList.toggle("on", x.getAttribute("data-pdf") === "all" && _philipsDateFilter === "all"); });
     renderPhilips();
   });
+// ---- 自绘日期选择器(带"有记录"绿点) 2026-12-22 ----
+// 原生 <input type=date> 的日历是浏览器自带 UI, 没法往里画标记, 所以四个日期框改成 readonly + 自绘弹层。
+// 选中后仍把 YYYY-MM-DD 写回 input.value 并派发 change —— 各页原有筛选逻辑一行都不用改。
+var DP_KIND = { pushDatePick: "push", personDatePick: "person", mijiaDatePick: "mijia", philipsDatePick: "philips" };
+var DP_CACHE = {};   // kind -> { at: ms, set: { "YYYY-MM-DD": 1 } }
+var DP_EL = null;
+var DP_STATE = { kind: "", input: null, y: 0, m: 0, sel: "" };
+function dpPad(n){ return (n < 10 ? "0" : "") + n; }
+function dpKey(y, m, d){ return y + "-" + dpPad(m + 1) + "-" + dpPad(d); }
+function dpTodayKey(){ var d = new Date(); return dpKey(d.getFullYear(), d.getMonth(), d.getDate()); }
+function dpEnsure(){
+  if (DP_EL) return DP_EL;
+  var el = document.createElement("div");
+  el.className = "dp-pop";
+  // 弹层内点击不冒泡到 document, 否则会被下面的"点空白关闭"立刻收掉
+  el.addEventListener("click", function(ev){ ev.stopPropagation(); });
+  document.body.appendChild(el);
+  DP_EL = el;
+  document.addEventListener("click", function(){ dpClose(); });
+  document.addEventListener("keydown", function(ev){ if (ev.key === "Escape") dpClose(); });
+  window.addEventListener("resize", function(){ dpClose(); });
+  window.addEventListener("scroll", function(){ dpClose(); }, true);
+  return el;
+}
+function dpClose(){ if (DP_EL) DP_EL.style.display = "none"; }
+function dpPosition(input){
+  var r = input.getBoundingClientRect();
+  var w = 252, vw = document.documentElement.clientWidth;
+  var left = r.left + window.scrollX;
+  if (left + w > window.scrollX + vw - 8) left = window.scrollX + vw - w - 8;
+  DP_EL.style.left = Math.max(8, left) + "px";
+  DP_EL.style.top = (r.bottom + window.scrollY + 6) + "px";
+}
+function dpOpen(input){
+  var kind = DP_KIND[input.id];
+  if (!kind) return;
+  dpEnsure();
+  var v = /^\d{4}-\d{2}-\d{2}$/.test(input.value || "") ? input.value : "";
+  var base = v ? new Date(v + "T00:00:00") : new Date();
+  DP_STATE = { kind: kind, input: input, y: base.getFullYear(), m: base.getMonth(), sel: v };
+  DP_EL.style.display = "block";
+  dpPosition(input);
+  dpRender();
+  dpLoad(kind);
+}
+function dpLoad(kind){
+  var c = DP_CACHE[kind];
+  if (c && Date.now() - c.at < 60000) return;   // 60 秒内复用, 不重复打接口
+  fetch("/api/record-dates?kind=" + encodeURIComponent(kind))
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      var set = {};
+      (d.dates || []).forEach(function(k){ set[k] = 1; });
+      DP_CACHE[kind] = { at: Date.now(), set: set };
+      if (DP_STATE.kind === kind) dpRender();
+    })
+    .catch(function(){ DP_CACHE[kind] = { at: Date.now(), set: {} }; });
+}
+function dpRender(){
+  var st = DP_STATE;
+  if (!DP_EL || !st.input) return;
+  var set = (DP_CACHE[st.kind] || {}).set || {};
+  var todayKey = dpTodayKey();
+  var lead = (new Date(st.y, st.m, 1).getDay() + 6) % 7;     // 周一当第一列
+  var daysInMonth = new Date(st.y, st.m + 1, 0).getDate();
+  var prevDays = new Date(st.y, st.m, 0).getDate();
+  var cells = [];
+  for (var i = 0; i < 42; i++){
+    var offset = i - lead;                                   // 相对本月 1 号的天数
+    var cy = st.y, cm = st.m, cday;
+    if (offset < 0){ cday = prevDays + offset + 1; cm = st.m - 1; if (cm < 0){ cm = 11; cy--; } }
+    else if (offset >= daysInMonth){ cday = offset - daysInMonth + 1; cm = st.m + 1; if (cm > 11){ cm = 0; cy++; } }
+    else cday = offset + 1;
+    var key = dpKey(cy, cm, cday);
+    var cls = "dp-cell" + ((offset < 0 || offset >= daysInMonth) ? " dim" : "");
+    if (key === todayKey) cls += " today";
+    if (key === st.sel) cls += " sel";
+    cells.push("<div class='" + cls + "' onclick=\"dpPick('" + key + "')\">" + cday +
+      (set[key] ? "<i class='dot'></i>" : "") + "</div>");
+  }
+  DP_EL.innerHTML =
+    "<div class='dp-head'>" +
+      "<button class='dp-nav' onclick='dpNav(-1)' title='上个月'>‹</button>" +
+      "<span class='dp-title'>" + st.y + "年" + (st.m + 1) + "月</span>" +
+      "<button class='dp-nav' onclick='dpNav(1)' title='下个月'>›</button>" +
+    "</div>" +
+    "<div class='dp-week'><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>" +
+    "<div class='dp-grid'>" + cells.join("") + "</div>" +
+    "<div class='dp-foot'>" +
+      "<button class='dp-btn' onclick='dpClear()'>清除</button>" +
+      "<span class='dp-legend'><i></i>有记录</span>" +
+      "<button class='dp-btn' onclick=\"dpPick('" + todayKey + "')\">今天</button>" +
+    "</div>";
+}
+function dpNav(step){
+  var m = DP_STATE.m + step, y = DP_STATE.y;
+  if (m < 0){ m = 11; y--; } else if (m > 11){ m = 0; y++; }
+  DP_STATE.y = y; DP_STATE.m = m;
+  dpRender();
+}
+function dpPick(key){
+  var input = DP_STATE.input;
+  if (!input) return;
+  input.value = key;
+  dpClose();
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+function dpClear(){
+  var input = DP_STATE.input;
+  if (!input) return;
+  input.value = "";
+  dpClose();
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+// 四个日期框: 关掉原生弹层(只读 + 隐藏日历图标), 点击统一走自绘
+Object.keys(DP_KIND).forEach(function(id){
+  var inp = document.getElementById(id);
+  if (!inp) return;
+  inp.setAttribute("readonly", "readonly");
+  inp.addEventListener("click", function(ev){ ev.preventDefault(); ev.stopPropagation(); dpOpen(this); });
+  inp.addEventListener("keydown", function(ev){ ev.preventDefault(); });
+  inp.addEventListener("focus", function(){ this.blur(); });
+});
 // 必须包一层: 直接传 loadPersonRecords 会把 click Event 当成 append=true,
   // 表现为"点刷新变成了往下翻页", 且 hasMore 为 false 时点了完全没反应
   $("btnRefreshPerson").addEventListener("click", function(){ loadPersonRecords(); });
