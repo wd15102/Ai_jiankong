@@ -22,7 +22,11 @@
 
    monitor.js  ──每台≥30分钟定时存档抓图──▶ captures/（看板垫图，不做AI不推送）  （常驻后台）
 
-   webapp.js :8790 ──▶ Web 看板（实时抓图 / AI 分析 / 历史报警 / 推送记录）
+   webapp.js :8790 ──▶ Web 看板（实时抓图 / AI 分析 / 历史报警 / 推送记录 / 登录态倒计时）
+
+   抓图链路(2026-12-20 起): 萤石云开放平台套餐到期后改走 App 私有接口
+     tools/ys7app.js(PUT /v3/devices/security/cover/home/capture) ← session 来自 data/app_session.json
+     session 24h 有效, 过期自愈: MuMu 模拟器冷启动一次萤石 App(服务端静默续期) → 读 MMKV 里的新 JWT
 ```
 
 ---
@@ -93,6 +97,22 @@ await store.updateEvents(ROOT, function (arr) {
 
 回归测试：`node tools/stress_events.js`（6 进程 × 120 条并发写，对照无锁实现会丢 600+ 条）。
 
+**萤石 App 登录态续期（抓图链路的地基）**
+萤石云开放平台套餐已到期，抓图改走 **App 私有接口**：请求头只认 App 登录态 `sessionId`（`data/app_session.json`，24 小时有效）。
+`tools/ys7app.js` 发抓图请求；登录态缺失/将过期/401 时由 `lib/ys7.js` 现场自愈。续期链路：
+
+```
+tools/ys7app_renew.js --force        # 续期入口(计划任务 + 看板按钮共用)
+  ├─ tools/ys7app_login.js           # 模拟登录(密文重放/明文 RSA)—— 服务端已全部拒绝(1407/1403/1402)
+  └─ 兜底: MuMu 模拟器冷启动萤石 App  # 服务端静默续期 → tools/ys7app_session.js 读 MMKV 取新 JWT
+```
+
+- **自动**：计划任务 `YS7AppSessionRenew` 每 2 小时检查一次，剩余 ≤120 分钟才续期。它跑的是 `tools/ys7app_renew_task.cmd`
+  （**不要**在计划任务里直接指 `.bat`：schtasks 会把 `.bat` 当参数丢给 `cmd.exe`，撞上 CVE-2024-24576 修复版的 9.0d 提示，回报 0x9009）。日志统一 `data/logs/ys7app_renew.log`。
+- **手动**：看板顶部「登录态倒计时」卡片，点击即续期（剩余 >120 分钟会直接提示无需续期，不折腾模拟器）。
+- **模拟器**：MuMu 12 新实例的 adb 端口是随机的（旧实例 7555，新建实例 16416 起），脚本不再写死端口；模拟器没开时会用
+  `MuMuManager control -v <实例> launch` 自己拉起「手机」实例，续期完再关掉。
+
 **语义化推送**
 标题形如 `亲爱的东哥 检测到双溪村-CP1云台机有人员活动`，点击卡片进入详情页看现场原图 + AI 结论（图片可点击放大、双指缩放）。
 
@@ -153,7 +173,12 @@ copy config.example.json config.json     # 然后填入自己的密钥
 │   ├── recheck_events.js        # 用当前 prompt 复核「设备端人形标签直通、没跑过 AI」的存量记录
 │   ├── repair_noimage_events.js # 给没配图的记录找回截图（默认预演，--apply 才写盘）
 │   ├── sweep_captures.js        # 清理历史遗留的孤儿抓图（默认预演，--apply 才删）
-│   └── stress_events.js         # 多进程并发写 events.json 的回归测试（对照组 vs 加锁组）
+│   ├── stress_events.js         # 多进程并发写 events.json 的回归测试（对照组 vs 加锁组）
+│   ├── ys7app.js                # 萤石 App 私有接口（抓图/设备列表，session 鉴权）
+│   ├── ys7app_session.js        # 从 MuMu 模拟器 MMKV 提取 sessionId（自动探测 adb 端口）
+│   ├── ys7app_login.js          # 模拟登录（现状：服务端已拒绝，留作备用）
+│   ├── ys7app_renew.js          # 登录态续期入口（--force 强制；模拟器没开会自启）
+│   └── ys7app_renew_task.cmd    # 计划任务的包装入口（node 直写日志，避开 .bat 的 0x9009）
 ├── config.example.json # 脱敏配置模板
 ├── config.json         # 真实配置（gitignore，含密钥）
 ├── public/ezuikit/     # 萤石直播播放器静态资源
@@ -223,6 +248,8 @@ copy config.example.json config.json     # 然后填入自己的密钥
 | GET | `/api/capture` | 实时抓图 |
 | GET | `/api/analyze` | 手动 AI 分析 |
 | GET | `/api/alarms/check` `/check-today` | 补录人形报警 |
+| GET | `/api/session` | 萤石 App 登录态剩余时间（只读，不抓图不耗配额） |
+| POST | `/api/session/renew` | 立即续期登录态（剩余 >120 分钟直接跳过；会拉起模拟器，已列入鉴权白名单） |
 
 ---
 
@@ -253,3 +280,4 @@ copy config.example.json config.json     # 然后填入自己的密钥
 - **花生壳客户端必须常驻**（含开机自启）。微信点菜单报「服务出现故障」时，99% 是穿透掉了，不是代码问题 —— 排查方法见 [docs/穿透方案.md](./docs/穿透方案.md)。
 - **排查推送问题**：`data/push_audit.txt` 记录每次推送成功/失败详情；`data/webhook_run.log` 是微信服务运行日志（由 `一键启动全部.bat` 落盘，服务输出不再只进隐藏窗口）。
 - 所有密钥都在 `config.json`，泄露后请到对应平台重置。
+- **画面全黑先看登录态**：看板顶部「登录态倒计时」归零即 session 过期，点一下卡片即续期；续期失败看 `data/logs/ys7app_renew.log`（多为 MuMu 模拟器启动失败）。
