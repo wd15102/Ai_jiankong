@@ -136,6 +136,10 @@ function devName(serial) {
 function deviceVillage(serial) { return devices.villageOf(cfg, serial); }
 
 // ---- 萤石推送记录（webhook 收到的 push_log.json，按消息类型分组展示） ----
+// push_log 读解析缓存(2026-12-23 P2): 文件 5.6MB, 推送记录页每个请求都整份 parse 太贵。
+// 缓存键 = 文件路径 + size + mtimeMs; webhook 写盘是 rename 原子替换, mtime 必变 → 自动失效。
+// 返回 arr.slice(): 元素对象共享, 调用方只读不写(buildPushGroups 会把结果塞进新对象)。
+let _pushLogCache = null; // { file, size, mtimeMs, value }
 function loadPushLog() {
   // 容错: webhook 的 logPush 是「readFileSync → push → writeFileSync 整份覆盖」(**非原子**),
   // 文件现在 4.7MB+, 写入窗口有几十毫秒。这个窗口里 webapp 读到的会是**被截断的 JSON**,
@@ -145,8 +149,15 @@ function loadPushLog() {
   const tries = [p, p + ".bak"];
   for (const f of tries) {
     try {
+      const st = fs.statSync(f);
+      if (_pushLogCache && _pushLogCache.file === f && _pushLogCache.size === st.size && _pushLogCache.mtimeMs === st.mtimeMs) {
+        return _pushLogCache.value.slice();
+      }
       const arr = JSON.parse(fs.readFileSync(f, "utf8"));
-      if (Array.isArray(arr)) return arr;
+      if (Array.isArray(arr)) {
+        _pushLogCache = { file: f, size: st.size, mtimeMs: st.mtimeMs, value: arr };
+        return arr.slice();
+      }
     } catch (e) { /* 试下一个 */ }
   }
   return [];
