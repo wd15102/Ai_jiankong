@@ -957,20 +957,22 @@ function startRenew() {
   return _renewProc;
 }
 
-async function doRenewSession(minMinutes) {
+// 2026-12-23: 续期只在 session 真正过期后才执行。
+// 萤石 App 只在过期后才用 rfSessionId 静默换新 session；未过期时冷启动 App 不会换（iat 不变），
+// 提前点续期只会白拉模拟器且必然失败 → 这里未过期直接返回，不打扰。
+async function doRenewSession() {
   const before = sessionStatus();
-  // 剩余还充足就不折腾(手动点击想强制续期时前端传 min=0)
-  if (before.leftSec != null && before.leftSec > (minMinutes == null ? 120 : minMinutes) * 60) {
-    return Object.assign({ renewed: false, message: "登录态剩余 " + Math.round(before.leftSec / 60) + " 分钟，暂无需续期" }, sessionStatus());
+  if (before.leftSec != null && before.leftSec > 0) {
+    return Object.assign({ renewed: false, message: "登录态还剩 " + Math.round(before.leftSec / 60) + " 分钟，未过期无需续期（App 只在过期后才换新）" }, sessionStatus());
   }
   const r = await startRenew();
   const after = sessionStatus();
   const tail = String(r.out || "").split(/\r?\n/).filter(Boolean).slice(-3).join(" / ");
-  const renewed = after.leftSec != null && (before.leftSec == null || after.exp !== before.exp || after.leftSec > before.leftSec + 60);
+  const renewed = after.leftSec != null && after.leftSec > 60;
   return Object.assign({
     renewed: renewed,
     code: r.code,
-    message: renewed ? ("剩余 " + Math.round(after.leftSec / 60) + " 分钟")
+    message: renewed ? ("已续期，剩余 " + Math.round(after.leftSec / 60) + " 分钟")
            : (r.code === 0 ? "已检查，无需续期" : ("续期失败：" + (tail || ("退出码 " + r.code)))),
     log: String(r.out || "").split(/\r?\n/).filter(Boolean).slice(-6)
   }, sessionStatus());
@@ -979,10 +981,8 @@ async function doRenewSession(minMinutes) {
     if (req.method === "GET" && p === "/api/session") { sendJson(res, 200, sessionStatus()); return; }
     if (req.method === "POST" && p === "/api/session/renew") {
       (async function() {
-        try {
-          const mn = u.searchParams.get("min");
-          sendJson(res, 200, await doRenewSession(mn == null ? 120 : parseInt(mn, 10)));
-        } catch (e) { sendJson(res, 500, { error: e.message }); }
+        try { sendJson(res, 200, await doRenewSession()); }
+        catch (e) { sendJson(res, 500, { error: e.message }); }
       })();
       return;
     }

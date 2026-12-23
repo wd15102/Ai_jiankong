@@ -1,23 +1,25 @@
-// 萤石 App session 续期（2026-12-20 v3：模拟登录重放, 模拟器退役）
-// 机制: data/.appcipher 存有登录 RSA 密文(从真实登录抓包导出, 密文不过期),
-//       服务端接受重放 → 每次 session 过期直接重放换新 session, 无需模拟器/无需明文密码。
-// 计划任务 YS7AppSessionRenew 每 2 小时跑一次: 剩余>2h 只做状态检查; 剩余≤2h/已过期 → 跑 login。
-// 2026-12-21: 计划任务改走 tools/ys7app_renew_task.cmd(直接跑 .bat 会被 schtasks 当参数交给 cmd.exe,
-//           触发 CVE-2024-24576 修复版的 9.0d 提示 → 0x9009); 日志见 data/logs/ys7app_renew.log;
-//           模拟登录(密文重放)已实测失效(1407/1403/1402), 现依赖模拟器冷启动续期。
-// 兜底: 登录失败时若模拟器开着, 走「App 冷启动续期」(v1 逻辑); 模拟器没开则报错等下轮。
-const { execSync, spawnSync } = require("child_process");
+// 萤石 App session 续期（2026-12-23 v4：真实过期后才续）
+//
+// 背景（实测）：
+// - App 的长期登录凭证是 MMKV 里的 rfSessionId（90 天）；调接口用的是 session（24h JWT）。
+// - App 只在 session **真正过期**后才用 rfSessionId 静默换新 session（走 ezim 私有长连接，HTTP 抓不到）。
+//   未过期时冷启动 App 不会换（iat 不变）；模拟器时钟拨快也不触发（以服务端时间为准）。
+// - 所以「剩 2 小时就续」必然失败（提取到的还是旧 JWT）；必须等 exp 过去之后再冷启动 App。
+//
+// 退出码：0=已完成（含"未过期跳过"）/ 4=模拟器不可用 / 5=过期后仍未换到新 session
+//
+// 计划任务 YS7AppSessionRenew 每 2 小时跑一次；看板「登录态倒计时」卡片点击也走这里（--force）。
+// --force: 忽略"未过期"限制（但仍要求 App 真的换出新的 iat 才算成功）。
+const { spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
-// 2026-12-22: adb 路径/端口不再写死。MuMu 12 新实例 adb 端口随机(旧 7555 / 新 16416 起),
-// 且模拟器没开时自动用 MuMuManager 启动实例("手机"优先), 冷启动 App 触发续期, 完成后关掉实例。
 const SESSION_FILE = path.join(__dirname, "..", "data", "app_session.json");
 const SESSION_TOOL = path.join(__dirname, "ys7app_session.js");
-const LOGIN_TOOL = path.join(__dirname, "ys7app_login.js");
 const FORCE = process.argv.includes("--force");
-const WAIT_MS = Number(process.env.RENEW_WAIT_MS || 25000);
-const THRESHOLD_MIN = Number(process.env.RENEW_THRESHOLD_MIN || 120);
+const APP_LAUNCH_MS = Number(process.env.RENEW_LAUNCH_WAIT_MS || 30000);
+const WAIT_MAX_MS = Number(process.env.RENEW_WAIT_MAX_MS || 8 * 60e3); // 过期后最多等这么久（等 App 私有通道换新）
+const POLL_MS = 5000;
 
 const MUMU_DIR = process.env.MUMU_DIR || "C:\\Program Files\\Netease\\MuMu\\nx_main";
 const MUMU_MANAGER = process.env.MUMU_MANAGER || path.join(MUMU_DIR, "MuMuManager.exe");
@@ -63,10 +65,13 @@ function connectedSerial(list) {
   return "";
 }
 
-// 模拟器没开就自己启动一个("手机"优先), 返回 { serial, started, index }
+// 启动 MuMu 实例("手机"优先)。返回 { serial, index }；已经在跑则直接返回现有实例
 function ensureEmulator() {
-  let serial = connectedSerial(mumuStarted());
-  if (serial) return { serial: serial, started: false, index: "" };
+  const started = mumuStarted();
+  let serial = connectedSerial(started);
+  if (serial) {
+    return { serial: serial, index: (started.filter(function (i) { return serial.indexOf(":" + i.port) > 0; })[0] || {}).index || "" };
+  }
   let pick = "";
   try {
     const j = JSON.parse(sh(QMM + " info -v all", 20000).stdout || "{}");
@@ -75,7 +80,7 @@ function ensureEmulator() {
     pick = phone || keys[0] || "";
   } catch (e) {}
   if (!pick) throw new Error("未找到 MuMu 实例(MuMuManager 不可用?)");
-  console.log("模拟器未运行, 启动 MuMu 实例 " + pick + " ...");
+  console.log("启动 MuMu 实例 " + pick + " ...");
   sh(QMM + " control -v " + pick + " launch", 90000);
   const t0 = Date.now();
   while (Date.now() - t0 < BOOT_WAIT_MS) {
@@ -83,46 +88,77 @@ function ensureEmulator() {
     serial = connectedSerial(mumuStarted());
     if (serial) {
       console.log("实例已就绪(" + serial + ", 用时 " + Math.round((Date.now() - t0) / 1000) + "s)");
-      return { serial: serial, started: true, index: pick };
+      return { serial: serial, index: pick };
     }
   }
   throw new Error("模拟器启动超时(" + Math.round(BOOT_WAIT_MS / 1000) + "s)");
 }
 
-function sessionLeftMin() {
-  try { const j = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8")); return Math.round((j.exp - Date.now()) / 60000); }
-  catch (e) { return -1; }
+function shutdownEmulator(index) {
+  if (!index) return;
+  console.log("关闭 MuMu 实例 " + index + " ...");
+  sh(QMM + " control -v " + index + " shutdown", 60000);
+}
+
+function readSession() {
+  try { return JSON.parse(fs.readFileSync(SESSION_FILE, "utf8")); } catch (e) { return null; }
+}
+function leftMs(j) { return j && j.exp ? (j.exp - Date.now()) : null; }
+function fmtLeft(ms) {
+  if (ms == null) return "未知";
+  if (ms <= 0) return "已过期";
+  return Math.round(ms / 60000) + " 分钟";
 }
 
 function main() {
-  const left0 = sessionLeftMin();
-  if (!FORCE && left0 >= THRESHOLD_MIN) {
-    console.log("session 剩余 " + left0 + " 分钟，充足，本轮跳过（下次剩余≤" + THRESHOLD_MIN + " 分钟时自动重登）");
+  const s0 = readSession();
+  const left0 = leftMs(s0);
+  if (!FORCE && left0 !== null && left0 > 0) {
+    console.log("session 仍有效（剩余 " + fmtLeft(left0) + "），App 只在过期后才换新，本轮跳过");
     return;
   }
-  console.log("session 剩余 " + left0 + " 分钟，执行登录续期（密文重放, 无需模拟器）...");
-  const ex = spawnSync("node", [LOGIN_TOOL], { encoding: "utf8", timeout: 120000 });
-  console.log((ex.stdout || "") + (ex.stderr || ""));
-  if (ex.status === 0) {
-    const left1 = sessionLeftMin();
-    console.log("续期完成, 剩余约 " + left1 + " 分钟");
-    return;
-  }
-  // 登录失败: 模拟器开着时兜底走 App 冷启动
-  console.log("登录失败, 尝试模拟器兜底(若在运行)...");
+  console.log(left0 === null ? "无 session 记录，执行续期..." :
+              "session 已过期（" + Math.round(-left0 / 60000) + " 分钟前），启动 App 让萤石静默换新...");
+
   let emu = null;
   try { emu = ensureEmulator(); }
-  catch (e2) { console.error("模拟器不可用: " + e2.message); process.exit(4); }
+  catch (e) {
+    console.error("模拟器不可用: " + e.message);
+    process.exit(4);
+  }
+
+  // 冷启动 App：App 发现 session 过期 → 用 rfSessionId 静默换新（私有通道，约几十秒）
   adb(emu.serial, "shell am force-stop com.videogo", 20000);
   sleepMs(2000);
   adb(emu.serial, "shell monkey -p com.videogo -c android.intent.category.LAUNCHER 1", 20000);
-  sleepMs(WAIT_MS);
-  const ex2 = spawnSync("node", [SESSION_TOOL], { encoding: "utf8", timeout: 120000 });
-  console.log((ex2.stdout || "") + (ex2.stderr || ""));
-  const left2 = sessionLeftMin();
-  if (left2 < 22 * 60) { console.error("兜底续期未成功(剩余 " + left2 + " 分钟)"); process.exit(5); }
+  console.log("App 已启动，等待它静默续期（约 " + Math.round(APP_LAUNCH_MS / 1000) + "s 启动 + 最多 " + Math.round(WAIT_MAX_MS / 60000) + " 分钟）...");
+  sleepMs(APP_LAUNCH_MS);
+
+  const exp0 = s0 && s0.exp;
+  const t0 = Date.now();
+  let ok = false;
+  while (Date.now() - t0 < WAIT_MAX_MS) {
+    const ex = spawnSync("node", [SESSION_TOOL], { encoding: "utf8", timeout: 60000 });
+    const out = (ex.stdout || "") + (ex.stderr || "");
+    const j = readSession();
+    if (j && j.exp && (j.exp !== exp0 || (s0 && j.exp > exp0 + 60000))) {
+      console.log("已换到新 session（iat=" + new Date(j.iat || j.exp - 86400e3).toLocaleString("zh-CN", { hour12: false }) +
+                  "，剩余 " + fmtLeft(leftMs(j)) + "）");
+      ok = true;
+      break;
+    }
+    if (Date.now() - t0 === 0) console.log("  [" + new Date().toLocaleTimeString("zh-CN", { hour12: false }) + "] 还没换新（iat 未变），继续等...");
+    sleepMs(POLL_MS);
+  }
+
   adb(emu.serial, "shell am force-stop com.videogo", 20000);
-  if (emu.started) { console.log("关闭本次自启的模拟器实例 " + emu.index); sh(QMM + " control -v " + emu.index + " shutdown", 60000); }
-  console.log("兜底续期完成, 剩余约 " + left2 + " 分钟");
+  if (ok) {
+    shutdownEmulator(emu.index);
+    console.log("续期完成，模拟器已关闭");
+  } else {
+    shutdownEmulator(emu.index);
+    console.error("等待超时：App 仍未换出新的 session（剩余 " + fmtLeft(leftMs(readSession())) + "）");
+    process.exit(5);
+  }
 }
 main();
