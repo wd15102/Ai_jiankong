@@ -14,6 +14,7 @@ const { push, pushTestTemplate } = require("./lib/push"); // 消息推送: 单�
 const capturename = require("./lib/capturename"); // 抓图文件名: {村名}_{日期}_{序列号}[_p].jpg
 const videoserve = require("./lib/videoserve"); // 米家报警视频静态服务(Range 分片播放)
 const capturepaths = require("./lib/capturepaths"); // captures 路径统一解析: <序列号>/<日期>/ 新结构 + 旧路径回退
+const devices = require("./lib/devices"); // 设备归属/命名唯一实现(与 webhook/monitor 共用)
 
 const ROOT = __dirname;
 const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "config.json"), "utf8"));
@@ -47,10 +48,8 @@ const PROTECTED_PATHS = [
   "/api/push-single",
   "/api/session/renew",   // 2026-12-22: 触发登录态续期(会拉起模拟器), 公网暴露时必须鉴权
 ];
-function isLoopback(req) {
-  const a = req.socket && req.socket.remoteAddress;
-  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
-}
+// isLoopback 用 lib/publicgate.js 的那一份(2026-12-23 收敛)
+const isLoopback = require("./lib/publicgate").isLoopback;
 // 返回 true 表示已被拦截（已回 401/403，调用方应 return）
 function tokenGate(req, u, res) {
   const p = u.pathname;
@@ -131,17 +130,10 @@ function sendJson(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 function devName(serial) {
-  const d = (cfg.devices || []).find(function(x){ return x.serial === serial; });
-  return d ? d.name : serial;
+  return devices.devNameOf(cfg, serial);
 }
-// 设备归属村子(按设备名前缀, 与 webhook.js 保持一致)
-function deviceVillage(serial) {
-  const d = (cfg.devices || []).find(function(x){ return x.serial === serial; });
-  const name = d ? d.name : String(serial || "");
-  if (name.indexOf("双溪村") >= 0) return "双溪村";
-  if (name.indexOf("木山村") >= 0) return "木山村";
-  return "";
-}
+// 设备归属村子(实现统一在 lib/devices.js, 2026-12-23 收敛)
+function deviceVillage(serial) { return devices.villageOf(cfg, serial); }
 
 // ---- 萤石推送记录（webhook 收到的 push_log.json，按消息类型分组展示） ----
 function loadPushLog() {

@@ -17,6 +17,7 @@ const capturename = require("./lib/capturename"); // 抓图文件名: {村名}_{
 const store = require("./lib/store"); // events.json 跨进程事务存储(与 webapp/webhook 共用同一把锁)
 const hdcapture = require("./lib/hdcapture"); // 高清抓图: 主码流截帧, 失败回落原抓图接口
 const capturepaths = require("./lib/capturepaths"); // captures 路径统一解析: <序列号>/<日期>/ 新结构
+const devices = require("./lib/devices"); // 设备归属/命名唯一实现(与 webhook/webapp 共用)
 
 const ROOT = __dirname;
 const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "config.json"), "utf8"));
@@ -29,18 +30,11 @@ function pickSerial(arg) {
   return w.serial;
 }
 function devName(serial) {
-  const d = (cfg.devices || []).find(function (x) { return x.serial === serial; });
-  return d ? d.name : serial;
+  return devices.devNameOf(cfg, serial);
 }
 function ts() { return new Date().toLocaleTimeString(); }
-// 设备归属哪个村(按名称前缀推断, 与 webapp/webhook 一致)
-function deviceVillage(serial) {
-  const d = (cfg.devices || []).find(function (x) { return x.serial === serial; });
-  const name = d ? d.name : String(serial || "");
-  if (name.indexOf("双溪村") >= 0) return "双溪村";
-  if (name.indexOf("木山村") >= 0) return "木山村";
-  return "";
-}
+// 设备归属哪个村(实现统一在 lib/devices.js, 2026-12-23 收敛)
+function deviceVillage(serial) { return devices.villageOf(cfg, serial); }
 
 async function grab(serial) {
   console.log("[" + ts() + "] 抓图 " + devName(serial) + " ...");

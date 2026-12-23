@@ -17,6 +17,8 @@ const hdcapture = require("./lib/hdcapture"); // 高清抓图: 主码流截帧, 
 const capturename = require("./lib/capturename"); // 抓图文件名: {村名}_{日期}_{序列号}[_p].jpg
 const ezvizVideo = require("./lib/ezviz_video"); // 萤石SD卡报警视频: 事件前后片段回放下载+转码(需 bin/ffmpeg-hevc.exe)
 const capturepaths = require("./lib/capturepaths"); // captures 路径统一解析: <序列号>/<日期>/ 新结构 + 旧路径回退
+const pushLib = require("./lib/push"); // 配额熔断状态唯一实现(与 webapp 共用同一份)
+const devices = require("./lib/devices"); // 设备归属/命名唯一实现(与 webapp/monitor 共用)
 
 const ROOT = __dirname;
 const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "config.json"), "utf8"));
@@ -219,14 +221,11 @@ function motionRetentionMs() {
   return (h > 0 ? h : 3) * 3600e3;
 }
 
-// 判断请求是否来自本机回环（127.0.0.1 / ::1）。注意: 花生壳穿透也从 127.0.0.1 反代, 单凭回环不足以判"本机"; 真正本机 = 回环地址 + 回环 Host + 无代理转发头(见 lib/publicgate.js isLocalRequest)。
-function isLoopback(req) {
-  const a = req.socket && req.socket.remoteAddress;
-  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
-}
-
 // ---------- 公网访问鉴权(实现见 lib/publicgate.js; wxServer.publicToken 配置后启用) ----------
-const _pg = require("./lib/publicgate").createPublicGate(cfg, isLoopback);
+// isLoopback 用 lib/publicgate.js 的那一份(2026-12-23 收敛: webhook/webapp 不再各写一份)
+const _pgMod = require("./lib/publicgate");
+const isLoopback = _pgMod.isLoopback;
+const _pg = _pgMod.createPublicGate(cfg);
 const publicGate = _pg.publicGate, tokUrl = _pg.tokUrl, PUBLIC_TOKEN = _pg.PUBLIC_TOKEN;
 
 // ---------- 自愈启动：HTTP 握手识别并接管旧实例（零子进程） ----------
@@ -1739,21 +1738,9 @@ function groupOf(openid) {
   }
   return null; // 默认组: 全部权限
 }
-// 设备归属哪个村(按名称前缀推断)
-function deviceVillage(serial) {
-  const d = (cfg.devices || []).find(function (x) { return x.serial === serial; });
-  const name = d ? d.name : (serial || "");
-  if (name.indexOf("双溪村") >= 0) return "双溪村";
-  if (name.indexOf("木山村") >= 0) return "木山村";
-  return "";
-}
-// 推送标题用的设备短名: 去掉型号后缀(木山村前门-PD1→木山村前门, 双溪村-CP1云台机→双溪村, 双溪村老家-C6H(当前离线)→双溪村老家); 查不到设备时用序列号
-function shortDevName(serial) {
-  const d = (cfg.devices || []).find(function (x) { return x.serial === serial; });
-  const name = d ? String(d.name) : String(serial || "");
-  const short = name.split("-")[0].trim();
-  return short || name || String(serial || "");
-}
+// 设备归属哪个村 / 推送标题用的设备短名 —— 实现统一在 lib/devices.js(2026-12-23 收敛)
+function deviceVillage(serial) { return devices.villageOf(cfg, serial); }
+function shortDevName(serial) { return devices.shortNameOf(cfg, serial); }
 // 模板标题键用的地点归一: 双溪村/双溪村老家 归并为"双溪村"(模板数量有限, 同类地点共用一个标题前缀)
 function placeKey(short) {
   const s = String(short || "");
@@ -2771,11 +2758,11 @@ function buildReportForDate(dateKey) {
     return e.source !== "kanjia" && !hidden.has(e.serial) && (e.ts || 0) >= mid && (e.ts || 0) < end;
   });
   const person = evts.filter(isPersonLikeEvent);
-  const villages = {}, devices = {};
+  const villages = {}, deviceCounts = {}; // 局部统计用, 不要和模块级的 devices(lib/devices) 撞名
   for (const e of person) {
     const v = eventVillage(e) || "其他";
     villages[v] = (villages[v] || 0) + 1;
-    devices[e.name || e.serial] = (devices[e.name || e.serial] || 0) + 1;
+    deviceCounts[e.name || e.serial] = (deviceCounts[e.name || e.serial] || 0) + 1;
   }
   const lines = person.slice(0, 30).map(function (e) {
     const t2 = new Date(e.ts || 0);
@@ -2784,7 +2771,7 @@ function buildReportForDate(dateKey) {
     const aiBrief = aiOk ? String(e.ai).replace(/\s+/g, " ").slice(0, 40) : (String(e.title || "").slice(0, 40) || "（AI未判读）");
     return "⏰" + hhmm + " " + (e.name || e.serial) + "｜" + aiBrief;
   });
-  return { date: m[1] + "-" + m[2] + "-" + m[3], total: person.length, villages: villages, devices: devices, lines: lines, rebuilt: true };
+  return { date: m[1] + "-" + m[2] + "-" + m[3], total: person.length, villages: villages, devices: deviceCounts, lines: lines, rebuilt: true };
 }
 
 // ---------- 每晚定时日报(默认20:00, 错过开机补发) ----------
@@ -2802,18 +2789,9 @@ function dailyReportDevices() {
 let _openidCache = { list: [], ts: 0 };
 const OPENID_CACHE_TTL = 3600e3; // 非空列表缓存1小时
 const OPENID_EMPTY_TTL = 60e3;   // 空列表缓存60秒(避免频繁重试消耗配额)
-let _quotaExhaustedUntil = 0; // 配额耗尽时记录到当天23:59:59
-
-function isQuotaExhausted() {
-  return Date.now() < _quotaExhaustedUntil;
-}
-
-function markQuotaExhausted() {
-  const now = new Date();
-  const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
-  _quotaExhaustedUntil = endOfDay.getTime();
-  console.log("[推送] ⚠️ API配额已耗尽，停止当天所有重试");
-}
+// 配额熔断状态(配额耗尽当天停手)统一在 lib/push.js —— 2026-12-23 收敛, 原来 webhook 自己抄了一份
+const isQuotaExhausted = pushLib.isQuotaExhausted;
+const markQuotaExhausted = pushLib.markQuotaExhausted;
 
 async function fetchOpenids(forceRefresh) {
   // 配额耗尽时直接返回空

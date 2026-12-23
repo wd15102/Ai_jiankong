@@ -49,16 +49,11 @@ function saveState() {
 
 function ts() { return new Date().toLocaleTimeString("zh-CN", { hour12: false }); }
 
-function deviceVillage() {
-  // 飞利浦设备暂不分组（后续可按名称前缀扩展）
-  return "";
-}
-
 // 下载报警图片到 captures 目录
 async function downloadAlarmImage(imgUrl, serial) {
   if (!imgUrl) return "";
   const now = Date.now();
-  const fname = capturename.captureFileName(serial, now, deviceVillage(), false);
+  const fname = capturename.captureFileName(serial, now, "", false); // 飞利浦设备暂不分组, 村名传空
   const file = path.join(capturepaths.captureSubdir(ROOT, serial, now), fname);
   try {
     const bytes = await philips.downloadImage(imgUrl, file);
