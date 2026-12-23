@@ -87,7 +87,6 @@ if (!DRY) {
   }
   console.log("== 已删除 ==", n, "个文件, 释放", (bytes / 1048576).toFixed(1), "MB, 缩略图", thumbs);
   // events 清理: 15 天前且非人形(或无 ts)的条目删; 近 15 天全留
-  const delNames = new Set(delFiles.map(p => p.name));
   const r = store.updateEvents(ROOT, function (arr) {
     const kept2 = arr.filter(function (e) {
       if (e.ts && e.ts > recentCut) return true;              // 近 15 天全留

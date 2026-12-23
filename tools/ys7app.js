@@ -10,7 +10,6 @@ const fs = require("fs");
 const path = require("path");
 
 const BASE = "https://api.ys7.com";
-const PIC_BASE = "https://i.ys7.com";
 const SESSION_FILE = path.join(__dirname, "..", "data", "app_session.json");
 const CLIENT = { "clientType": "3", "osVersion": "12", "clientVersion": "7.9.6.261030",
                  "netType": "WIFI", "clientNo": "web_site", "clientName": "PGBM10",

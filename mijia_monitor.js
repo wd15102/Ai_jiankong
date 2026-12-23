@@ -69,7 +69,6 @@ async function buildRecord(unit, existIds, isBackfill) {
   const base = day + "/" + hhmmss + "_" + (types[0] || "event") + "_" + fileId;
   const imgFile = base + ".jpg";
   const hdFile = base + "_hd.jpg";
-  const isPerson = types.indexOf("PeopleMotion") >= 0;
 
   // 所有事件都优先取视频高清帧; 失败 -> 回落设备标清图
   let imgOk = false, hdOk = false;
@@ -126,7 +125,6 @@ async function pushOne(rec) {
   const body = "时间：" + rec.time + "\n类型：" + rec.labels.join("、") +
     (rec.desc ? "\n备注：" + rec.desc : "") + "\n地点：爷爷老家";
   const imgFile = rec.hdFile || rec.imgFile || "";
-  const imgAbs = imgFile ? path.join(CAP_DIR, imgFile) : "";
   try {
     // 详情页链接(带 token): /detail?file=xxx 展示现场照片
     const pubBase = ((CFG.wxTest || {}).publicBase || "").replace(/\/$/, "");

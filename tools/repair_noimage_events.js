@@ -58,7 +58,6 @@ function scanCaptures() {
 }
 
 function keyOf(e) { return String(e.serial || "") + "@" + Number(e.ts || 0); }
-function fmt(ts) { return new Date(ts).toLocaleString("zh-CN", { hour12: false }); }
 
 (async function main() {
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "config.json"), "utf8"));

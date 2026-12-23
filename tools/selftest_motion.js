@@ -108,7 +108,6 @@ function sortByTs(files) {
         verdict = "blob:面积" + (top.area / md.PX0 * 100).toFixed(1) + "% 边缘" + top.edgeRatio.toFixed(2) +
           " 填充" + top.fill.toFixed(2) + " 质心(" + top.cx.toFixed(0) + "," + top.cy.toFixed(0) + ")";
       }
-      const aiPerson = /有人/.test(e.ai) && !/无人.*有人|zhipu:无人/.test(e.ai);
       const label = e.person ? "真值:有人" : "真值:无人";
       console.log("  " + e.time + " " + label + " | 本地" + (r.personLike ? "命中" : "未中") + " | " + verdict);
       console.log("      AI: " + aiShort);

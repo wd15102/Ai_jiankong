@@ -4,7 +4,6 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
 const crypto = require("crypto");
 const { createClient } = require("./lib/ys7");
 const { analyzeImage } = require("./lib/ai");
@@ -145,26 +144,6 @@ function deviceVillage(serial) {
 }
 
 // ---- 萤石推送记录（webhook 收到的 push_log.json，按消息类型分组展示） ----
-const PUSH_TYPE_NAMES = {
-  "sound_detection": "声音侦测",
-  "10002": "移动侦测", "15504": "人形检测", "15505": "区域入侵", "15506": "人形侦测",
-  "device_online": "设备上线", "device_offline": "设备离线", "online": "设备上线", "offline": "设备离线",
-  "intelligentDetection": "智能检测", "SmartHumanDet": "人形检测", "AI": "AI算法结果", "agent": "AI算法结果",
-  "VMD": "视频移动侦测", "motiondetect": "移动侦测", "pet_detection": "宠物侦测", "PetDetection": "宠物侦测",
-  "SmartVehicleDet": "车辆检测", "VehicleDet": "车辆检测", "CarDet": "车辆检测",
-  "15003": "宠物侦测", "15008": "异声侦测", "15010": "有人出现", "10120": "有人出现",
-  "15510": "人形检测", "15520": "人形检测",
-  "storage_status": "存储状态"
-};
-function pushTypeName(type) {
-  if (PUSH_TYPE_NAMES[type]) return PUSH_TYPE_NAMES[type];
-  if (String(type).indexOf("155") === 0) return "人形检测";
-  if (String(type).indexOf("Ircut") === 0) return "红外滤光切换";
-  if (String(type).indexOf("IntelligentTag") === 0) return "智能标签";
-  if (String(type).indexOf("Pet") === 0 || String(type).indexOf("pet") === 0) return "宠物侦测";
-  if (String(type).indexOf("Vehicle") >= 0 || String(type).indexOf("Car") >= 0) return "车辆检测";
-  return type;
-}
 function loadPushLog() {
   // 容错: webhook 的 logPush 是「readFileSync → push → writeFileSync 整份覆盖」(**非原子**),
   // 文件现在 4.7MB+, 写入窗口有几十毫秒。这个窗口里 webapp 读到的会是**被截断的 JSON**,
@@ -353,7 +332,7 @@ function buildPushGroups(limit, offset, typeFilter, deviceFilter, personFilter, 
     else if (rawType === "15003" || /pet/i.test(rawType)) key = "pet"; // App 数字码: 15003 宠物出现
     else if (HUMAN_TYPES.test(rawType)) key = "human";
     // 兜底: 155xx 报警码(15504 人形检测 / 15506 人形侦测 / 15505 区域入侵…)。这两台设备当前
-    // 不推 155 码(2026-10-08 实测 18750 条里一条都没有), 但代码里 PUSH_TYPE_NAMES 已经认它们,
+    // 不推 155 码(2026-10-08 实测 18750 条里一条都没有), 但这里仍按下述兜底归类,
     // 说明文档/其它型号设备可能上报 —— 一旦萤石改格式, 别静默丢掉人物活动事件。
     else if (/^155\d\d$/.test(rawType) || /SmartHuman|HumanDet|PeopleDet|intelligentDet/i.test(rawType)) key = "human";
     else if (/pet/i.test(rawType)) key = "pet";

@@ -143,12 +143,6 @@ select{background:var(--btn);color:var(--text);border:1px solid var(--border);bo
 .cards.list-view .card{display:flex;align-items:center;margin-bottom:8px}
 .cards.list-view .card img{width:110px;height:78px}
 .card img{width:100%;height:180px;object-fit:cover;display:block;background:#0b0f14;cursor:zoom-in}
-/* 无截图占位: 记录本身没有配图(推送时没抓到画面), 或配图已被清理。
-   不加这个占位时, <img src="/captures/"> 加载失败后只剩 180px 的 #0b0f14 黑底 —— 看板上的"黑屏卡片" */
-.card .no-pic{width:100%;height:180px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;background:#0b0f14;color:#5b6b7c;font-size:12px;user-select:none}
-.card .no-pic .sub{opacity:.55;font-size:11px}
-.cards.list-view .card .no-pic{width:110px;height:78px;gap:1px;font-size:11px}
-.cards.list-view .card .no-pic .sub{display:none}
 .card-meta{padding:10px 14px 4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .card-meta .t{color:var(--text2);font-size:12px}
 .card-meta .dev{background:#1a3a4a;color:#7cc4ff;border-radius:4px;padding:2px 8px;font-size:12px}
@@ -760,36 +754,6 @@ function lbPlayVideo(ev){
   try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch(err){}
 }
 
-
-// 萤石推送记录的每条记录需要一个"含义说明"，避免出现"无内容描述"
-// 后端的 text 字段在 VMD/motiondetect 这类推送里本来就不存在（萤石端没传）
-// 这里按消息类型补一段人类能懂的描述
-const PUSH_TIPS = {
-  "motiondetect": "画面有移动触发（萤石端像素级侦测，不一定是人/动物）",
-  "VMD": "萤石 VMD 视频移动侦测：画面像素变化触发，不一定是人/动物",
-  "10002": "移动侦测：像素级移动事件",
-  "15504": "人形检测：萤石 AI 检测到人出现在画面中",
-  "15505": "区域入侵：在指定警戒区域内检测到活动",
-  "15506": "人形侦测：人形出现在画面中",
-  "device_online": "设备恢复连接",
-  "device_offline": "设备离线（可能断电或断网）",
-  "online": "设备恢复连接",
-  "offline": "设备离线（可能断电或断网）",
-  "pet_detection": "宠物侦测：检测到猫/狗等宠物",
-  "PetDetection": "宠物侦测：检测到猫/狗等宠物",
-  "intelligentDetection": "萤石智能侦测",
-  "SmartHumanDet": "萤石智能人形检测",
-  "IntelligentTag": "萤石多标签上报：人/宠物标签混在一起，看板已按 payload 真实标签分流到人形或宠物分组",
-  "PeopleDetectionEvent": "萤石人体检测事件（无截图，人形检测有效）",
-  "storage_status": "存储卡/云存储状态变化",
-  "AI": "萤石 AI 算法推送",
-  "agent": "萤石 AI 智能体推送"
-};
-function pushDesc(type, text){
-  if (text && text.trim()) return { html: esc(text), muted: false };
-  var tip = PUSH_TIPS[type] || ("萤石推送 · 消息类型：" + type);
-  return { html: esc(tip), muted: true };
-}
 
 // ---- 推送截图灯箱: 点击缩略图在当前页放大, 点击遮罩/×/Esc 关闭 ----
 var PUSH_ITEMS = []; // 与行渲染顺序一致, 供灯箱取回该项的时间/设备/AI结论
@@ -1697,14 +1661,6 @@ async function checkAlarms(){
     }
   } catch(e){ hideOverlay(); $("liveStatus").textContent = "查询失败: " + e.message; }
   finally { btn.disabled = false; btn.textContent = oldHtml; }
-}
-
-// 图片加载失败(记录里的 file 指向的图已被清理/从未落地)时换成占位, 避免留下一块黑底
-function picFallback(img){
-  var d = document.createElement("div");
-  d.className = "no-pic";
-  d.innerHTML = '<span>截图已失效</span><span class="sub">文件已被清理</span>';
-  if (img.parentNode) img.parentNode.replaceChild(d, img);
 }
 
 function renderCards(events){

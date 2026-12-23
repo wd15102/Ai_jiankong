@@ -71,11 +71,6 @@ async function downloadAlarmImage(imgUrl, serial) {
 }
 
 // SD卡视频走P2P SDK直连摄像头(无HTTP API), 开通云存储后 videoUrl 有值即可下载
-const { execFile } = require("child_process");
-const ADB = "adb";
-const DEVICE = "127.0.0.1:7555";
-const APP_PKG = "com.tphp.philips.iot";
-
 async function downloadAlarmVideo(videoUrl, serial) {
   if (!videoUrl) return "";
   try {
@@ -95,13 +90,6 @@ async function downloadAlarmVideo(videoUrl, serial) {
 }
 
 
-// 飞利浦设备端已自带人形检测(etype=7/tagNames含人形), 无需AI复核
-// person 直接采信设备端标签, 与萤石设备端人形标签直通逻辑一致
-function isDeviceHuman(alarm) {
-  const tagNames = alarm.tagNames || [];
-  return tagNames.indexOf("人形") >= 0 || alarm.etype === 7;
-}
-
 // 推送微信 — 只推东哥
 async function pushAlarm(ev) {
   if (!cfg.wxTest || !cfg.wxTest.enabled) return;
@@ -109,7 +97,6 @@ async function pushAlarm(ev) {
     // 2026-12-09 修: 标题必须带报警类型(人形检测→"有人来了"), 与萤石「地点-事件」格式一致
     const typeLabel = ev.person ? "有人来了" : (ev.title === "移动侦测" ? "画面变动" : String(ev.title || "报警"));
     const title = DEVICE_NAME + "-" + typeLabel;
-    const body = ev.person ? "检测到有人活动" : "画面有变化";
     // 只推东哥
     const selfOpenid = cfg.push && cfg.push.selfOpenid;
     if (!selfOpenid) { console.log("  推送跳过: 未配置 selfOpenid"); return; }

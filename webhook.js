@@ -2546,20 +2546,6 @@ async function sendDigestCustom(openid, onlySerial, village) {
     await sendCustomText(openid, "查询失败: " + e.message.slice(0, 60));
   }
 }
-function todayPersonEvents() {
-  const evts = loadEventsArr();
-  const hidden = hiddenSerialSet();
-  const d = new Date();
-  const midnight = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  return evts.filter(function (e) {
-    return e.source !== "kanjia" && (e.ts || 0) >= midnight && isPersonLikeEvent(e) && !hidden.has(e.serial);
-  }).map(function (e) {
-    const t = new Date(e.ts || Date.now());
-    const hh = ("0" + t.getHours()).slice(-2) + ":" + ("0" + t.getMinutes()).slice(-2);
-    return { timeText: hh, name: e.name || e.serial || "", file: e.file || "", ai: String(e.ai || ""), title: String(e.title || ""), serial: e.serial || "", provider: e.provider || "", ezvizPic: e.ezvizPic || "" };
-  }).sort(function (a, b) { return a.timeText < b.timeText ? -1 : 1; });
-}
-
 // ---------- 被动回复:图文消息(news) ----------
 function replyNews(fromUser, toUser, articles) {
   let xml = "<xml><ToUserName><![CDATA[" + fromUser + "]]></ToUserName>" +
