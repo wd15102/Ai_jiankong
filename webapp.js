@@ -967,7 +967,8 @@ async function doRenewSession() {
   }
   // 过期但不在夜间窗口(0:00-6:00): 自动续期会等到窗口内再续（把新过期时间定到 0 点）；手动点则立即续
   const h = new Date().getHours();
-  const night = (Number(process.env.RENEW_NIGHT_START || 0) >= Number(process.env.RENEW_NIGHT_END || 6)) ? true : (h >= Number(process.env.RENEW_NIGHT_START || 0) && h < Number(process.env.RENEW_NIGHT_END || 6));
+  const _ns = Number(process.env.RENEW_NIGHT_START || 21), _ne = Number(process.env.RENEW_NIGHT_END || 23);
+  const night = (_ns >= _ne) ? true : (h >= _ns && h < _ne);
   const autoWait = !night && (process.env.RENEW_NIGHT_OFF !== "1");
   const r = await startRenew();
   const after = sessionStatus();

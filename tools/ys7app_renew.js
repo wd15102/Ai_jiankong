@@ -23,12 +23,12 @@ const RETRY_COOLDOWN_MS = Number(process.env.RENEW_RETRY_COOLDOWN_MS || 10 * 60e
 const APP_LAUNCH_MS = Number(process.env.RENEW_LAUNCH_WAIT_MS || 30000);
 const WAIT_MAX_MS = Number(process.env.RENEW_WAIT_MAX_MS || 8 * 60e3); // 过期后最多等这么久（等 App 私有通道换新）
 const POLL_MS = 5000;
-// 夜间窗口（2026-12-24 东哥选方案B：过期改到 0 点，白天不要过期）
+// 续期窗口（2026-12-24 东哥定：过期改到 21 点档，白天不要过期）
 // 萤石 session 的 exp = 签发时刻 + 24h（固定 86400s）。App 只在「真过期」后才换新 session，
 // 所以过期钟点 = 续期时刻钟点。做法：过期后先不续，只在夜间窗口 [NIGHT_START, NIGHT_END) 才续 →
-// 新 exp 落在次日同一钟点（0 点刚过）。窗口外过期就等，把抓图空档压到这一次。
-const NIGHT_START_H = Number(process.env.RENEW_NIGHT_START || 0);
-const NIGHT_END_H = Number(process.env.RENEW_NIGHT_END || 2);   // 到 02:00 结束（保证新 exp 落在 0:00~2:00，贴近 0 点）
+// 新 exp 落在次日同一钟点（21 点档）。窗口外过期就等，把抓图空档压到这一次。
+const NIGHT_START_H = Number(process.env.RENEW_NIGHT_START || 21);
+const NIGHT_END_H = Number(process.env.RENEW_NIGHT_END || 23);   // 21:00-23:00 窗口：东哥选 21 点档过期/续期，新 exp 落在 21:0x
 const NIGHT_WINDOW_OFF = process.env.RENEW_NIGHT_OFF === "1";
 function inNightWindow(d) {
   if (NIGHT_WINDOW_OFF) return true;
@@ -143,9 +143,9 @@ function main() {
     console.log("session 仍有效（剩余 " + fmtLeft(left0) + "），App 只在过期后才换新，本轮跳过");
     return;
   }
-  // 方案B：过期了但不在夜间窗口 → 等，不续（把新过期时间定到 0 点）
+  // 方案B：过期了但不在续期窗口 → 等，不续（把新过期时间定到 21 点）
   if (!FORCE && !inNightWindow()) {
-    console.log("session 已过期，但不在夜间窗口（" + NIGHT_START_H + ":00-" + NIGHT_END_H + ":00），等 0 点后再续（避免新过期时间落在白天）");
+    console.log("session 已过期，但不在续期窗口（" + NIGHT_START_H + ":00-" + NIGHT_END_H + ":00），等窗口内再续（避免新过期时间落在白天）");
     return;
   }
   console.log(left0 === null ? "无 session 记录，执行续期..." :
