@@ -140,7 +140,21 @@ function main() {
   const s0 = readSession();
   const left0 = leftMs(s0);
   if (!FORCE && left0 !== null && left0 > 0) {
-    console.log("session 仍有效（剩余 " + fmtLeft(left0) + "），App 只在过期后才换新，本轮跳过");
+    // 未过期：正常情况下直接跳过。但用户可能刚手动「退出登录→重新登录」过 —— 模拟器开着时
+    // 顺手做一次 MMKV 提取，若拿到更晚过期的 session（exp 更大）就采用它（刷新有效期）。
+    let pulled = false;
+    try {
+      const emuNow = connectedSerial(mumuStarted());
+      if (emuNow) {
+        const ex = spawnSync("node", [SESSION_TOOL], { encoding: "utf8", timeout: 60000 });
+        const j1 = readSession();
+        if (j1 && j1.exp && j1.exp > (left0 + Date.now()) + 60e3) {
+          pulled = true;
+          console.log("检测到更新的 session（剩余 " + fmtLeft(leftMs(j1)) + "），已刷新");
+        }
+      }
+    } catch (e0) {}
+    if (!pulled) console.log("session 仍有效（剩余 " + fmtLeft(left0) + "），App 只在过期后才换新，本轮跳过");
     return;
   }
   // 方案B：过期了但不在续期窗口 → 等，不续（把新过期时间定到 21 点）
