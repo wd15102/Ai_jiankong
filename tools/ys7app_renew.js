@@ -17,6 +17,9 @@ const path = require("path");
 const SESSION_FILE = path.join(__dirname, "..", "data", "app_session.json");
 const SESSION_TOOL = path.join(__dirname, "ys7app_session.js");
 const FORCE = process.argv.includes("--force");
+const WATCH = process.argv.includes("--watch");       // 常驻: 每几分钟看一次, 过期即续(配合开机自启/快捷方式)
+const WATCH_TICK_MS = Number(process.env.RENEW_WATCH_TICK_MS || 60000);
+const RETRY_COOLDOWN_MS = Number(process.env.RENEW_RETRY_COOLDOWN_MS || 10 * 60e3); // 过期但续期失败后, 10 分钟内不重复拉模拟器
 const APP_LAUNCH_MS = Number(process.env.RENEW_LAUNCH_WAIT_MS || 30000);
 const WAIT_MAX_MS = Number(process.env.RENEW_WAIT_MAX_MS || 8 * 60e3); // 过期后最多等这么久（等 App 私有通道换新）
 const POLL_MS = 5000;
@@ -161,4 +164,37 @@ function main() {
     process.exit(5);
   }
 }
-main();
+
+// 常驻模式: 每 WATCH_TICK_MS 看一次 session, 过期(或缺失)就执行一次续期; 失败退避 RETRY_COOLDOWN_MS
+// 退出方式: Ctrl+C / 关窗口; 日志写到 data/logs/ys7app_renew.log(与计划任务同一份)
+function watchLoop() {
+  let lastFailAt = 0;
+  console.log("[" + new Date().toLocaleString("zh-CN", { hour12: false }) + "] ys7app_renew --watch 启动(每 " + Math.round(WATCH_TICK_MS / 1000) + "s 检查一次)");
+  setInterval(function () {
+    let j = null;
+    try { j = readSession(); } catch (e) {}
+    const left = leftMs(j);
+    if (left !== null && left > 0) return;                     // 还有效, 什么都不做
+    if (Date.now() - lastFailAt < RETRY_COOLDOWN_MS) return;    // 上次失败, 等冷却
+    console.log("[" + new Date().toLocaleString("zh-CN", { hour12: false }) + "] 检测到 session " + (left === null ? "缺失" : "已过期") + ", 开始自动续期...");
+    const r = spawnSync(process.execPath, [__filename, "--force"], { encoding: "utf8", timeout: 20 * 60e3 });
+    const out = ((r.stdout || "") + (r.stderr || "")).trim().split(/\r?\n/).filter(Boolean).slice(-4).join(" | ");
+    if (r.status === 0) {
+      console.log("[" + new Date().toLocaleString("zh-CN", { hour12: false }) + "] 自动续期完成: " + out);
+      lastFailAt = 0;
+    } else {
+      lastFailAt = Date.now();
+      console.error("[" + new Date().toLocaleString("zh-CN", { hour12: false }) + "] 自动续期失败(退出码 " + r.status + "): " + out + "；" + Math.round(RETRY_COOLDOWN_MS / 60000) + " 分钟内不重试");
+    }
+  }, WATCH_TICK_MS);
+  // 立即检查一次(避免刚启动时还在等第一个 tick)
+  setTimeout(function () {
+    const j = readSession(); const left = leftMs(j);
+    if (left === null || left <= 0) {
+      console.log("[" + new Date().toLocaleString("zh-CN", { hour12: false }) + "] 启动时检测到 session " + (left === null ? "缺失" : "已过期") + ", 立即续期...");
+      const r = spawnSync(process.execPath, [__filename, "--force"], { encoding: "utf8", timeout: 20 * 60e3 });
+      if (r.status !== 0) { lastFailAt = Date.now(); console.error("自动续期失败(退出码 " + r.status + ")"); }
+    }
+  }, 3000);
+}
+if (WATCH) watchLoop(); else main();
