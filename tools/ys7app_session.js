@@ -2,7 +2,7 @@
 // 2026-12-20 改版：MMKV 直读为主（App 不需要在前台，进程在不在都行，只要模拟器开着），
 // logcat 兜底。session 24h 有效；App 冷启动且已过期时会用 90 天 rfSessionId 静默续期
 // （MMKV mm_com.videogo.data.UserVariable 里那个 days=90 的 JWT 就是续期凭证，实测不能直接当 session 用）。
-const { execSync } = require("child_process");
+const { execSync, execFileSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
@@ -83,6 +83,14 @@ function run(cmd, timeoutMs) {
   return execSync(cmd, { encoding: "utf8", maxBuffer: 30 * 1024 * 1024, timeout: timeoutMs || 30000 });
 }
 
+// 2026-12-24: 用 execFileSync(数组参数) 调 adb —— 不再拼 shell 字符串。
+// 之前 `su -c 'cp ...'` 这层引号在 adb shell 里会被吃掉, cp 实际没执行(抽到的还是旧文件),
+// 导致「重登后仍提取到旧 session」。su 0 cp 这种形式实测可用。
+function adbRaw(args, timeoutMs) {
+  try { return execFileSync(ADB, args, { encoding: "utf8", maxBuffer: 30 * 1024 * 1024, timeout: timeoutMs || 30000 }); }
+  catch (e) { return String((e && e.stdout) || ""); }
+}
+
 function pickSessionJWT(text) {
   const re = /eyJhbGciOiJIUzM4[A-Za-z0-9_.\-]{200,420}/g;
   let best = null;
@@ -92,7 +100,9 @@ function pickSessionJWT(text) {
       const pl = JSON.parse(Buffer.from(m[0].split(".")[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"));
       // 只要 24h 档的会话 JWT（90 天那个是续期凭证 rfSessionId，当 session 用会 401）
       if (pl.exp && pl.iat && pl.exp - pl.iat <= 90000 && pl.exp > Date.now() / 1000) {
-        if (!best || pl.exp > best.exp) best = { jwt: m[0], exp: pl.exp * 1000, iat: pl.iat * 1000 };
+        // 2026-12-24 修 bug: best.exp 存的是毫秒, 这里原来拿「秒」的 pl.exp 去比,
+        // 导致永远只有第一个命中的旧 session 能赢(重登后提取不到新 session)。
+        if (!best || pl.exp * 1000 > best.exp) best = { jwt: m[0], exp: pl.exp * 1000, iat: pl.iat * 1000 };
       }
     } catch (e) {}
   }
@@ -108,9 +118,10 @@ function fromMMKV() {
     try {
       // mm1_<pid>: webhook/monitor/webapp 三进程可能同时提取, 固定名会互踩(竞态)
       const MM1 = "/data/local/tmp/mm1_" + process.pid;
-      run(q(ADB) + " -s " + SERIAL + " shell \"su -c 'cp /data/data/com.videogo/files/mmkv/" + f + " " + MM1 + "; chmod 644 " + MM1 + "'\"", 15000);
-      run(q(ADB) + " -s " + SERIAL + " pull " + MM1 + " \"" + path.join(TMP, f) + "\"", 15000);
-      try { run(q(ADB) + " -s " + SERIAL + " shell \"su -c 'rm -f " + MM1 + "'\"", 10000); } catch (e1) {}
+      adbRaw(["-s", SERIAL, "shell", "su 0 cp /data/data/com.videogo/files/mmkv/" + f + " " + MM1], 20000);
+      adbRaw(["-s", SERIAL, "shell", "su 0 chmod 666 " + MM1], 10000);
+      adbRaw(["-s", SERIAL, "pull", MM1, path.join(TMP, f)], 20000);
+      try { adbRaw(["-s", SERIAL, "shell", "su 0 rm -f " + MM1], 10000); } catch (e1) {}
     } catch (e) { continue; }
   }
   let best = null;
