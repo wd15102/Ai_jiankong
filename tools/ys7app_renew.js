@@ -28,7 +28,7 @@ const POLL_MS = 5000;
 // 所以过期钟点 = 续期时刻钟点。做法：过期后先不续，只在夜间窗口 [NIGHT_START, NIGHT_END) 才续 →
 // 新 exp 落在次日同一钟点（0 点刚过）。窗口外过期就等，把抓图空档压到这一次。
 const NIGHT_START_H = Number(process.env.RENEW_NIGHT_START || 0);
-const NIGHT_END_H = Number(process.env.RENEW_NIGHT_END || 6);
+const NIGHT_END_H = Number(process.env.RENEW_NIGHT_END || 2);   // 到 02:00 结束（保证新 exp 落在 0:00~2:00，贴近 0 点）
 const NIGHT_WINDOW_OFF = process.env.RENEW_NIGHT_OFF === "1";
 function inNightWindow(d) {
   if (NIGHT_WINDOW_OFF) return true;
