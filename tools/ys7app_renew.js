@@ -23,6 +23,19 @@ const RETRY_COOLDOWN_MS = Number(process.env.RENEW_RETRY_COOLDOWN_MS || 10 * 60e
 const APP_LAUNCH_MS = Number(process.env.RENEW_LAUNCH_WAIT_MS || 30000);
 const WAIT_MAX_MS = Number(process.env.RENEW_WAIT_MAX_MS || 8 * 60e3); // 过期后最多等这么久（等 App 私有通道换新）
 const POLL_MS = 5000;
+// 夜间窗口（2026-12-24 东哥选方案B：过期改到 0 点，白天不要过期）
+// 萤石 session 的 exp = 签发时刻 + 24h（固定 86400s）。App 只在「真过期」后才换新 session，
+// 所以过期钟点 = 续期时刻钟点。做法：过期后先不续，只在夜间窗口 [NIGHT_START, NIGHT_END) 才续 →
+// 新 exp 落在次日同一钟点（0 点刚过）。窗口外过期就等，把抓图空档压到这一次。
+const NIGHT_START_H = Number(process.env.RENEW_NIGHT_START || 0);
+const NIGHT_END_H = Number(process.env.RENEW_NIGHT_END || 6);
+const NIGHT_WINDOW_OFF = process.env.RENEW_NIGHT_OFF === "1";
+function inNightWindow(d) {
+  if (NIGHT_WINDOW_OFF) return true;
+  d = d || new Date();
+  const h = d.getHours();
+  return NIGHT_START_H >= NIGHT_END_H ? (h >= NIGHT_START_H || h < NIGHT_END_H) : (h >= NIGHT_START_H && h < NIGHT_END_H);
+}
 
 const MUMU_DIR = process.env.MUMU_DIR || "C:\\Program Files\\Netease\\MuMu\\nx_main";
 const MUMU_MANAGER = process.env.MUMU_MANAGER || path.join(MUMU_DIR, "MuMuManager.exe");
@@ -98,9 +111,19 @@ function ensureEmulator() {
 }
 
 function shutdownEmulator(index) {
-  if (!index) return;
-  console.log("关闭 MuMu 实例 " + index + " ...");
-  sh(QMM + " control -v " + index + " shutdown", 60000);
+  if (index) {
+    console.log("关闭 MuMu 实例 " + index + " ...");
+    sh(QMM + " control -v " + index + " shutdown", 60000);
+  }
+  // 2026-12-24 东哥要求：续期完成后连模拟器进程一起退出。
+  // MuMuManager 的 shutdown 只关 Android 实例，主界面进程 MuMuNxMain 仍驻留；这里再 taskkill 掉它
+  // （MuMuNxService 是系统服务，不动；下次 launch 会自动拉起主进程）
+  const k = sh("taskkill /F /IM MuMuNxMain.exe", 30000);
+  if ((k.stdout || "").toUpperCase().indexOf("SUCCESS") >= 0 || (k.stdout || "").indexOf("成功") >= 0) {
+    console.log("已退出 MuMu 主进程(MuMuNxMain.exe)");
+  } else {
+    console.log("MuMu 主进程未在运行（或已退出）");
+  }
 }
 
 function readSession() {
@@ -118,6 +141,11 @@ function main() {
   const left0 = leftMs(s0);
   if (!FORCE && left0 !== null && left0 > 0) {
     console.log("session 仍有效（剩余 " + fmtLeft(left0) + "），App 只在过期后才换新，本轮跳过");
+    return;
+  }
+  // 方案B：过期了但不在夜间窗口 → 等，不续（把新过期时间定到 0 点）
+  if (!FORCE && !inNightWindow()) {
+    console.log("session 已过期，但不在夜间窗口（" + NIGHT_START_H + ":00-" + NIGHT_END_H + ":00），等 0 点后再续（避免新过期时间落在白天）");
     return;
   }
   console.log(left0 === null ? "无 session 记录，执行续期..." :
@@ -175,6 +203,7 @@ function watchLoop() {
     try { j = readSession(); } catch (e) {}
     const left = leftMs(j);
     if (left !== null && left > 0) return;                     // 还有效, 什么都不做
+    if (!inNightWindow()) return;                              // 过期但不在夜间窗口 → 等
     if (Date.now() - lastFailAt < RETRY_COOLDOWN_MS) return;    // 上次失败, 等冷却
     console.log("[" + new Date().toLocaleString("zh-CN", { hour12: false }) + "] 检测到 session " + (left === null ? "缺失" : "已过期") + ", 开始自动续期...");
     const r = spawnSync(process.execPath, [__filename, "--force"], { encoding: "utf8", timeout: 20 * 60e3 });
@@ -190,7 +219,7 @@ function watchLoop() {
   // 立即检查一次(避免刚启动时还在等第一个 tick)
   setTimeout(function () {
     const j = readSession(); const left = leftMs(j);
-    if (left === null || left <= 0) {
+    if ((left === null || left <= 0) && inNightWindow()) {
       console.log("[" + new Date().toLocaleString("zh-CN", { hour12: false }) + "] 启动时检测到 session " + (left === null ? "缺失" : "已过期") + ", 立即续期...");
       const r = spawnSync(process.execPath, [__filename, "--force"], { encoding: "utf8", timeout: 20 * 60e3 });
       if (r.status !== 0) { lastFailAt = Date.now(); console.error("自动续期失败(退出码 " + r.status + ")"); }

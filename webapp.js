@@ -965,6 +965,10 @@ async function doRenewSession() {
   if (before.leftSec != null && before.leftSec > 0) {
     return Object.assign({ renewed: false, message: "登录态还剩 " + Math.round(before.leftSec / 60) + " 分钟，未过期无需续期（App 只在过期后才换新）" }, sessionStatus());
   }
+  // 过期但不在夜间窗口(0:00-6:00): 自动续期会等到窗口内再续（把新过期时间定到 0 点）；手动点则立即续
+  const h = new Date().getHours();
+  const night = (Number(process.env.RENEW_NIGHT_START || 0) >= Number(process.env.RENEW_NIGHT_END || 6)) ? true : (h >= Number(process.env.RENEW_NIGHT_START || 0) && h < Number(process.env.RENEW_NIGHT_END || 6));
+  const autoWait = !night && (process.env.RENEW_NIGHT_OFF !== "1");
   const r = await startRenew();
   const after = sessionStatus();
   const tail = String(r.out || "").split(/\r?\n/).filter(Boolean).slice(-3).join(" / ");
@@ -972,7 +976,7 @@ async function doRenewSession() {
   return Object.assign({
     renewed: renewed,
     code: r.code,
-    message: renewed ? ("已续期，剩余 " + Math.round(after.leftSec / 60) + " 分钟")
+    message: renewed ? ("已续期，剩余 " + Math.round(after.leftSec / 60) + " 分钟" + (autoWait ? "（本次为手动续期；自动续期会等到 0 点后才执行）" : ""))
            : (r.code === 0 ? "已检查，无需续期" : ("续期失败：" + (tail || ("退出码 " + r.code)))),
     log: String(r.out || "").split(/\r?\n/).filter(Boolean).slice(-6)
   }, sessionStatus());
