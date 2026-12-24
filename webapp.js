@@ -945,7 +945,7 @@ function startRenew() {
     const onData = function (b) { out += String(b); try { if (logStream) logStream.write(String(b)); } catch (e) {} };
     child.stdout.on("data", onData);
     child.stderr.on("data", onData);
-    const timer = setTimeout(function () { try { child.kill(); } catch (e) {} }, 8 * 60e3); // 续期含模拟器自启, 最多 8 分钟
+    const timer = setTimeout(function () { try { child.kill(); } catch (e) {} }, 15 * 60e3); // 续期含模拟器自启+等待, 最多 15 分钟
     child.on("close", function (code) {
       clearTimeout(timer);
       closeLog();
