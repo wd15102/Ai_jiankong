@@ -30,6 +30,24 @@ const POLL_MS = 5000;
 const NIGHT_START_H = Number(process.env.RENEW_NIGHT_START || 21);
 const NIGHT_END_H = Number(process.env.RENEW_NIGHT_END || 1);    // 21:00-次日01:00 窗口（跨零点）：覆盖 21 点档过期，留出漂移余量
 const NIGHT_WINDOW_OFF = process.env.RENEW_NIGHT_OFF === "1";
+// 2026-12-25: 跨进程互斥锁。触发源有三个：计划任务(每 5 分钟)、常驻 watch(每 60 秒)、看板手动点击。
+// 同时过期时会并发启动 MuMu / 同时操作 App，互相干扰。锁文件 10 分钟未更新视为残留。
+const LOCK_FILE = path.join(__dirname, "..", "data", "_renew.lock");
+function acquireLock() {
+  try {
+    const st = fs.statSync(LOCK_FILE);
+    if (Date.now() - st.mtimeMs < 10 * 60e3) {
+      console.log("另一个续期进程正在运行（锁 " + String(fs.readFileSync(LOCK_FILE, "utf8")).trim() + "），本轮跳过");
+      return false;
+    }
+    console.log("发现残留锁（" + Math.round((Date.now() - st.mtimeMs) / 60000) + " 分钟前），接管");
+  } catch (e) {}
+  try { fs.writeFileSync(LOCK_FILE, String(process.pid), "utf8"); } catch (e) {}
+  return true;
+}
+function releaseLock() {
+  try { if (String(fs.readFileSync(LOCK_FILE, "utf8")).trim() === String(process.pid)) fs.unlinkSync(LOCK_FILE); } catch (e) {}
+}
 function inNightWindow(d) {
   if (NIGHT_WINDOW_OFF) return true;
   d = d || new Date();
@@ -162,9 +180,13 @@ function main() {
     console.log("session 已过期，但不在续期窗口（" + NIGHT_START_H + ":00-" + NIGHT_END_H + ":00），等窗口内再续（避免新过期时间落在白天）");
     return;
   }
-  console.log(left0 === null ? "无 session 记录，执行续期..." :
-              "session 已过期（" + Math.round(-left0 / 60000) + " 分钟前），启动 App 让萤石静默换新...");
+  // 2026-12-25: --force 时 left0 可能还是正的，原来会打印成「已过期（-669 分钟前）」，文案纠正
+  console.log(FORCE
+    ? "强制续期（当前剩余 " + fmtLeft(left0) + "），启动 App 让萤石换新..."
+    : (left0 === null ? "无 session 记录，执行续期..." :
+       "session 已过期（" + Math.round(-left0 / 60000) + " 分钟前），启动 App 让萤石静默换新..."));
 
+  if (!acquireLock()) return;
   let emu = null;
   try { emu = ensureEmulator(); }
   catch (e) {
@@ -197,6 +219,7 @@ function main() {
   }
 
   adb(emu.serial, "shell am force-stop com.videogo", 20000);
+  releaseLock();
   if (ok) {
     shutdownEmulator(emu.index);
     console.log("续期完成，模拟器已关闭");
