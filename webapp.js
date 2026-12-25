@@ -21,6 +21,55 @@ const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "config.json"), "utf8"));
 const PORT = ((cfg.webapp || {}).port) || 8790;
 const VERSION = "2026-10-07.30"; // +推送记录四筛选全部服务端化: person/day 也进 buildPushGroups(修"筛选出2条却有39页"的页内筛选错位), API 返回 grand
 
+// ---------- 运行日志落盘 + 进程级异常兜底 (2026-12-25) ----------
+// 背景: 12-24 起多次出现「看板跑着跑着就打不开, 日志停在某一行, 既没有 [关闭] 也没有 [启动失败]」。
+// 查 data/webapp_run.log 历史堆栈确认根因有两类:
+//   ① handler 内同步异常(如畸形百分号编码的 decodeURIComponent / 非法 URL 的 new URL)冒泡到
+//      http.Server 的 request 事件, Node 打印堆栈后**整个进程退出** —— 前台运行时堆栈只进控制台,
+//      窗口一关就什么都留不下, 于是表现为「无声退出」。
+//   ② 两个实例同时启动抢 8790, 接管重试后仍 EADDRINUSE → process.exit(1)。
+// 这里做四件事:
+//   1) console 输出同步追加到 data/webapp_run.log(仅前台 TTY 运行时补写, 避免 bat 重定向时重复写)
+//   2) uncaughtException / unhandledRejection 只记 data/webapp_error.log, **不杀进程**
+//   3) 退出(exit/异常退出)前清理 data/webapp.pid, 避免残留死 pid 让下次启动误判
+//   4) EADDRINUSE 接管重试加上限, 失败时先清 pid 再退出
+const LOG_FILE = path.join(ROOT, "data", "webapp_run.log");
+const ERR_LOG = path.join(ROOT, "data", "webapp_error.log");
+const _STDOUT_IS_TTY = !!process.stdout.isTTY;
+function _ts() {
+  const d = new Date(), p2 = function(n) { return (n < 10 ? "0" : "") + n; };
+  return d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + " " +
+         p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":" + p2(d.getSeconds());
+}
+function _writeLog(line) {
+  try { fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true }); fs.appendFileSync(LOG_FILE, "[" + _ts() + "] " + line + "\n"); } catch (e) {}
+}
+function _writeErrLog(line) {
+  try { fs.mkdirSync(path.dirname(ERR_LOG), { recursive: true }); fs.appendFileSync(ERR_LOG, "[" + _ts() + "] " + line + "\n"); } catch (e) {}
+}
+const _origLog = console.log.bind(console);
+const _origErr = console.error.bind(console);
+console.log = function() {
+  _origLog.apply(console, arguments);
+  if (_STDOUT_IS_TTY) _writeLog(Array.prototype.map.call(arguments, function(a) { return String(a); }).join(" "));
+};
+console.error = function() {
+  _origErr.apply(console, arguments);
+  const line = Array.prototype.map.call(arguments, function(a) { return String(a); }).join(" ");
+  if (_STDOUT_IS_TTY) _writeLog("[ERR] " + line);
+  _writeErrLog(line);
+};
+process.on("uncaughtException", function(err) {
+  const msg = (err && err.stack) ? err.stack : String(err);
+  _writeLog("[uncaughtException] 已兜住, 进程继续运行\n" + msg);
+  _writeErrLog("uncaughtException\n" + msg);
+});
+process.on("unhandledRejection", function(reason) {
+  const msg = (reason && reason.stack) ? reason.stack : String(reason);
+  _writeLog("[unhandledRejection] 已兜住, 进程继续运行\n" + msg);
+  _writeErrLog("unhandledRejection\n" + msg);
+});
+
 // ---------- Web 看板鉴权：防止公网隧道下被未授权抓图/删记录/一键关服 ----------
 // 本地 127.0.0.1 访问免令牌（同机/SSH 转发均视为本地）；非本地访问敏感接口必须带 ?token=xxx
 // token 来源：config.json webapp.apiToken；未配置则自动生成并持久化到 data/webapp_token.txt
@@ -95,8 +144,10 @@ async function cleanupStaleInstance() {
   } else if (old) {
     await shutdownOldInstance();
   }
-  fs.mkdirSync(path.dirname(PID_FILE), { recursive: true });
-  fs.writeFileSync(PID_FILE, String(process.pid));
+  try {
+    fs.mkdirSync(path.dirname(PID_FILE), { recursive: true });
+    fs.writeFileSync(PID_FILE, String(process.pid));
+  } catch (e) { console.error("[启动] 写 pid 文件失败(不影响启动): " + e.message); }
 }
 
 // AI 模型展示名
@@ -886,16 +937,25 @@ function detectNewEvents() {
 setInterval(detectNewEvents, 30000);
 
 // ---- HTTP ----
-function makeHandler() {
-  return function (req, res) {
-    const u = new URL(req.url, "http://localhost");
+// 2026-12-25 拆成 raw + guard 两层: guard 兜住 raw 抛出的所有同步异常,
+// 单个请求出错只回 500, 不再冒泡到 http.Server 把整个进程带走。
+function makeRawHandler() {
+  return function rawHandler(req, res) {
+    let u;
+    try { u = new URL(req.url || "/", "http://localhost"); }
+    catch (e) {
+      console.error("[请求拒绝] 非法 URL: " + String(req.url).slice(0, 200));
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad Request");
+      return;
+    }
     const p = u.pathname;
     if (tokenGate(req, u, res)) return;
     if (p === "/__who") { sendJson(res, 200, { app: APP_NAME, version: VERSION, pid: process.pid }); return; }
     if (p === "/__shutdown") {
       if (u.searchParams.get("pid") === String(process.pid)) {
         sendJson(res, 200, { ok: true });
-        console.log("[关闭] 收到新实例接管请求，正在退出...");
+        console.log("[关闭] 收到新实例接管请求(来源 " + (req.socket && req.socket.remoteAddress || "?") + ")，正在退出...");
         removePidIfMine();
         setTimeout(function() { process.exit(0); }, 300);
       } else { res.writeHead(403); res.end(""); }
@@ -1366,18 +1426,41 @@ async function doRenewSession() {
   };
 }
 
+// guard 层: 兜住 raw handler 的同步异常(路由里 fs / 解码 / JSON 解析等), 回 500 不崩进程
+function makeHandler() {
+  const rawHandler = makeRawHandler();
+  return function guardedHandler(req, res) {
+    try {
+      rawHandler(req, res);
+    } catch (e) {
+      const msg = (e && e.stack) ? e.stack : String(e);
+      console.error("[请求异常已兜住] " + (req && req.method ? req.method : "?") + " " + String(req && req.url).slice(0, 300) + "\n" + msg);
+      try {
+        if (res && !res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+          res.end('{"error":"服务器内部错误"}');
+        } else if (res) { res.end(); }
+      } catch (e2) { /* 连接已断, 忽略 */ }
+    }
+  };
+}
+
 let currentServer = null;
+let _bindRetry = 0; // 8790 被占时的接管重试次数上限, 防止两个实例互抢时无限重启
 function startServer(retry) {
   currentServer = http.createServer(makeHandler());
   currentServer.once("error", function(err) {
-    if (err.code === "EADDRINUSE" && retry) {
-      console.log("[启动] 端口 " + PORT + " 被占用，尝试接管后重试...");
+    if (err.code === "EADDRINUSE" && retry && _bindRetry < 3) {
+      _bindRetry++;
+      console.log("[启动] 端口 " + PORT + " 被占用(第 " + _bindRetry + "/3 次)，尝试接管后重试...");
       (async function() {
         try { await shutdownOldInstance(); } catch (e) {}
-        setTimeout(function(){ startServer(false); }, 500);
+        setTimeout(function(){ startServer(true); }, 800);
       })();
     } else {
-      console.error("[启动失败]", err.message);
+      console.error("[启动失败] " + err.message + "（重试 " + _bindRetry + " 次后放弃）");
+      _writeErrLog("[启动失败] " + err.message + "（重试 " + _bindRetry + " 次后放弃）");
+      removePidIfMine(); // 启动失败必须清掉 pid, 否则残留死 pid 会让下次启动误判
       process.exit(1);
     }
   });
@@ -1388,7 +1471,12 @@ function startServer(retry) {
   });
 }
 
-cleanupStaleInstance().then(function() { startServer(true); });
+// 注意: 这里必须带 .catch —— 否则 cleanupStaleInstance 里任何异常都会让 promise 拒绝,
+// startServer 永远不执行, 进程活着却不监听 8790(比崩溃更难查)。
+cleanupStaleInstance().then(function() { startServer(true); }).catch(function(e) {
+  console.error("[启动] cleanupStaleInstance 异常, 仍尝试启动: " + (e && e.message ? e.message : e));
+  startServer(true);
+});
 
 // 启动时自动抓一轮所有在线设备的画面
 setTimeout(async function() {
@@ -1417,3 +1505,4 @@ function gracefulExit() {
 
 process.on("SIGINT", gracefulExit);
 process.on("SIGTERM", gracefulExit);
+process.on("exit", function() { removePidIfMine(); }); // 任何退出路径都清 pid(含 uncaught 兜底后的正常退出)
